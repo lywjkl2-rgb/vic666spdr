@@ -20,6 +20,10 @@ local GOVERNMENT_PRIORITY = { "GOVERNMENT_OLIGARCHY", "GOVERNMENT_CLASSICAL_REPU
 local GOVERNOR_PRIORITY = { "GOVERNOR_THE_RESOURCE_MANAGER", "GOVERNOR_THE_EDUCATOR", "GOVERNOR_THE_DEFENDER" }
 local PANTHEON_PRIORITY = { "BELIEF_GOD_OF_THE_FORGE", "BELIEF_RELIGIOUS_SETTLEMENTS" }
 
+-- AUTO waits while one of these screens is open; the player handles them, leader meetings included.
+local PLAYER_SCREENS = { "DiplomacyActionView", "DiplomacyDealView", "GovernmentScreen", "GovernorPanel", "TechTree", "CivicsTree", "ReligionScreen",
+	"GreatPeoplePopup", "GreatWorksOverview", "CityStates", "TradeOverview", "WorldRankings", "TopOptionsMenu" }
+
 -- On-screen text. Logs keep the English keys.
 local TEXT = {
 	tick = "모드", advise = "추천", found_city = "도시 건설", research = "연구", civic = "제도",
@@ -197,14 +201,27 @@ local function DoCivic(player)
 end
 
 ------------------------------------------------------------------ government, policies, pantheon
--- Policies for the empty slots only: { slotIndex -> policy row }.
+local function Rank(policyIndex)
+	for i, name in ipairs(POLICY_PRIORITY) do
+		local row = GameInfo.Policies[name]
+		if row and row.Index == policyIndex then return i end
+	end
+	return #POLICY_PRIORITY + 1
+end
+
+-- Policies to slot in: { slotIndex -> policy row }. Fills empty slots, and replaces a
+-- card with a better-ranked one only while changing policies costs nothing.
 local function PlanPolicies(player)
 	local culture = player:GetCulture()
 	local used, picks, any = {}, {}, false
 	local slots = culture:GetNumPolicySlots()
+	local free = Try("policy_cost", function()
+		return culture:GetCostToUnlockPolicies() == 0 and not culture:PolicyChangeMade()
+	end)
 	for i = 0, slots - 1 do used[culture:GetSlotPolicy(i)] = true end
 	for i = 0, slots - 1 do
-		if culture:GetSlotPolicy(i) == -1 then
+		local current = culture:GetSlotPolicy(i)
+		if current == -1 or free then
 			local slot = GameInfo.GovernmentSlots[culture:GetSlotType(i)].GovernmentSlotType
 			local row = PickByPriority(GameInfo.Policies, POLICY_PRIORITY,
 				function(r)
@@ -213,7 +230,7 @@ local function PlanPolicies(player)
 						and (r.GovernmentSlotType == slot or slot == "SLOT_WILDCARD")
 				end,
 				function(r) return r.Index end)
-			if row then used[row.Index] = true; picks[i] = row; any = true end
+			if row and (current == -1 or Rank(row.Index) < Rank(current)) then used[row.Index] = true; picks[i] = row; any = true end
 		end
 	end
 	return any and picks or nil
@@ -227,12 +244,13 @@ local function DoPolicies(player)
 	end
 	local may, ask = MayAsk("policy")
 	if not may then return false end
-	local add, names = {}, {}
+	local clear, add, names = {}, {}, {}
 	for slot, row in pairs(picks) do
+		if player:GetCulture():GetSlotPolicy(slot) ~= -1 then clear[#clear + 1] = slot end
 		add[slot] = row.Hash
 		names[#names + 1] = row.PolicyType
 	end
-	player:GetCulture():RequestPolicyChanges({}, add)
+	player:GetCulture():RequestPolicyChanges(clear, add)
 	Log("policy", { items = table.concat(names, " "), try = ask.n })
 	return true
 end
@@ -285,7 +303,7 @@ local function DoPantheon(player)
 	return true
 end
 
--- Appoints a new governor. Promoting and placing them is still up to the player.
+-- Appoints a new governor. Promoting them is still up to the player.
 local function PlanGovernor(player)
 	local governors = player:GetGovernors()
 	if not governors:CanAppoint() then return nil end
@@ -308,6 +326,31 @@ local function DoGovernor(player)
 	UI.RequestPlayerOperation(Me(), PlayerOperations.APPOINT_GOVERNOR, p)
 	Log("governor", { item = row.GovernorType, try = ask.n })
 	return true
+end
+
+-- Only called when the game itself says a governor is idle.
+local function PlaceGovernor(player)
+	local may, ask = MayAsk("place_governor")
+	if not may then return end
+	local governors, idle = player:GetGovernors(), {}
+	for row in GameInfo.Governors() do
+		if governors:HasGovernor(row.Hash) then
+			local city = Try("governor_city", function() return governors:GetGovernor(row.Hash):GetAssignedCity() end)
+			if not city then idle[#idle + 1] = row end
+		end
+	end
+	local target
+	for _, city in player:GetCities():Members() do
+		if not Try("city_governor", function() return city:GetAssignedGovernor() end) then target = city; break end
+	end
+	if #idle == 0 or not target then return end
+	local row = idle[(ask.n - 1) % #idle + 1]
+	local p = {}
+	p[PlayerOperations.PARAM_GOVERNOR_TYPE] = row.Index
+	p[PlayerOperations.PARAM_PLAYER_ONE] = Me()
+	p[PlayerOperations.PARAM_CITY_DEST] = target:GetID()
+	UI.RequestPlayerOperation(Me(), PlayerOperations.ASSIGN_GOVERNOR, p)
+	Log("place_governor", { item = row.GovernorType, city = target:GetID(), try = ask.n })
 end
 
 ------------------------------------------------------------------ production
@@ -531,6 +574,11 @@ end
 local function DoEndTurn()
 	if m_endTurnAt and m_clock - m_endTurnAt < END_TURN_RETRY_SECONDS then return end
 	local block = Try("blocking", BlockingName)
+	if block == "ENDTURN_BLOCKING_GOVERNOR_IDLE" then
+		Try("place_governor", function() PlaceGovernor(Players[Me()]) end)
+	elseif m_asked.place_governor then
+		m_asked.place_governor.done = true
+	end
 	if block then
 		if block ~= m_lastBlock then Log("blocked", { by = block }) end
 		m_lastBlock = block
@@ -615,10 +663,24 @@ local function Advise()
 end
 
 ------------------------------------------------------------------ main loop
+local function OpenPlayerScreen()
+	for _, name in ipairs(PLAYER_SCREENS) do
+		local open = Try("screen_" .. name, function()
+			local screen = ContextPtr:LookUpControl("/InGame/" .. name)
+			return screen and not screen:IsHidden()
+		end)
+		if open then return name end
+	end
+end
+
 local function Tick()
 	local player = Players[Me()]
 	if not player or not player:IsTurnActive() then return end
 	Confirm("tick")
+	if OpenPlayerScreen() then
+		SetStatus("T" .. Turn() .. "  화면이 열려 있어 기다리는 중")
+		return
+	end
 	if CountCities(player) > 0 then Confirm("found_city") end
 	SetStatus("T" .. Turn() .. "  진행 중")
 	-- One order per tick; each step is isolated so one API failure cannot stop the rest.
@@ -691,7 +753,7 @@ local function Subscribe(name, handler)
 end
 
 local function Initialize()
-	Log("loaded", { version = 2 })
+	Log("loaded", { version = 3 })
 	ContextPtr:SetHide(false)
 	ContextPtr:SetUpdate(OnUpdate)
 	Controls.ToggleButton:RegisterCallback(Mouse.eLClick, function()

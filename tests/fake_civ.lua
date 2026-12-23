@@ -2,7 +2,7 @@
 -- It checks the bot's logic, NOT that the real game behaves the same way.
 LOG, REQUESTS, LABEL = {}, {}, {}
 W = { turn = 1, active = true, tech = -1, civic = -1, techs = {}, block = nil, breakResearch = false,
-	slots = {}, gov = 0, govOpen = false, pantheon = false, titles = 0, buildDrops = 0, stuck = false }
+	slots = {}, gov = 0, govOpen = false, pantheon = false, titles = 0, cost = 35, changed = false, idle = false, buildDrops = 0, stuck = false }
 print = function(s) LOG[#LOG + 1] = s end
 local function rows(list, key)
 	local t = {}
@@ -26,11 +26,11 @@ GameInfo = {
 	GameSpeeds = { [1] = { GameSpeedType = "GAMESPEED_ONLINE" } },
 }
 Locale = { Lookup = function(s) return s end }
-PlayerOperations = { PARAM_TECH_TYPE = 1, PARAM_CIVIC_TYPE = 2, PARAM_INSERT_MODE = 3, VALUE_EXCLUSIVE = 4, PARAM_BELIEF_TYPE = 6, PARAM_GOVERNOR_TYPE = 7, APPOINT_GOVERNOR = "governor", FOUND_PANTHEON = "pantheon", RESEARCH = "research", PROGRESS_CIVIC = "civic" }
+PlayerOperations = { PARAM_TECH_TYPE = 1, PARAM_CIVIC_TYPE = 2, PARAM_INSERT_MODE = 3, VALUE_EXCLUSIVE = 4, PARAM_BELIEF_TYPE = 6, PARAM_GOVERNOR_TYPE = 7, APPOINT_GOVERNOR = "governor", ASSIGN_GOVERNOR = "assign", PARAM_PLAYER_ONE = 8, PARAM_CITY_DEST = 9, FOUND_PANTHEON = "pantheon", RESEARCH = "research", PROGRESS_CIVIC = "civic" }
 CityOperationTypes = { PARAM_UNIT_TYPE = 1, PARAM_BUILDING_TYPE = 2, PARAM_INSERT_MODE = 3, PARAM_MILITARY_FORMATION_TYPE = 5, VALUE_EXCLUSIVE = 4, BUILD = "build" }
 MilitaryFormationTypes = { STANDARD_MILITARY_FORMATION = 0 }
 UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", FOUND_CITY = "found", MOVE_TO = "move", FORTIFY = "fortify", SKIP_TURN = "skip" }
-EndTurnBlockingTypes = { NO_ENDTURN_BLOCKING = 0, ENDTURN_BLOCKING_PANTHEON = 9 }
+EndTurnBlockingTypes = { NO_ENDTURN_BLOCKING = 0, ENDTURN_BLOCKING_PANTHEON = 9, ENDTURN_BLOCKING_GOVERNOR_IDLE = 10 }
 ActionTypes = { ACTION_ENDTURN = "end" }
 Mouse = { eLClick = 1, eRClick = 2 }
 local handlers = {}
@@ -54,6 +54,7 @@ local function addCity(x, y)
 	function c:GetID() return self.id end
 	function c:GetX() return x end
 	function c:GetY() return y end
+	function c:GetAssignedGovernor() return nil end
 	function c:GetName() return "CITY" .. self.id end
 	function c:GetBuildQueue() return { GetCurrentProductionTypeHash = function() return c.prod end, CanProduce = function() return true end } end
 	CITIES[#CITIES + 1] = c
@@ -75,11 +76,13 @@ function P:GetCulture() return { GetProgressingCivic = function() return W.civic
 	CanProgress = function() return true end, GetCultureCost = function() return 5 end, GetCultureYield = function() return 1 end,
 	GetNumPolicySlots = function() return W.slots[0] and 2 or 0 end, GetSlotPolicy = function(_, i) return W.slots[i] end,
 	GetSlotType = function(_, i) return i end, IsPolicyUnlocked = function() return true end, IsPolicyObsolete = function() return false end,
-	RequestPolicyChanges = function(_, _, add) REQUESTS[#REQUESTS + 1] = "policy"
+	GetCostToUnlockPolicies = function() return W.cost end, PolicyChangeMade = function() return W.changed end,
+	RequestPolicyChanges = function(_, clear, add) REQUESTS[#REQUESTS + 1] = "policy"
 		for slot, hash in pairs(add) do W.slots[slot] = hash - 1001 end end,
 	GetCurrentGovernment = function() return W.gov end, IsGovernmentUnlocked = function() return W.govOpen end,
 	RequestChangeGovernment = function(_, hash) REQUESTS[#REQUESTS + 1] = "government"; W.gov = hash - 1001 end } end
-function P:GetGovernors() return { CanAppoint = function() return W.titles > 0 end, HasGovernor = function() return false end } end
+function P:GetGovernors() return { CanAppoint = function() return W.titles > 0 end, HasGovernor = function() return W.idle end,
+	GetGovernor = function() return { GetAssignedCity = function() return nil end } end } end
 function P:GetReligion() return { CanCreatePantheon = function() return W.pantheon end } end
 Players = { [0] = P }
 PlayerManager = { GetAlive = function() return { P } end }
@@ -94,7 +97,7 @@ Map = { GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlo
 		IsImpassable = function() return false end, GetOwner = function() return -1 end, IsFreshWater = function() return false end } end }
 UI = {
 	RequestPlayerOperation = function(_, op, p) REQUESTS[#REQUESTS + 1] = op
-		if op == "research" then W.tech = p[1] - 1001 elseif op == "governor" then if p[7] == 0 then W.titles = W.titles - 1 end elseif op == "pantheon" then W.pantheon = false else W.civic = p[2] - 1001 end end,
+		if op == "research" then W.tech = p[1] - 1001 elseif op == "assign" then if p[9] == 1 then W.idle, W.block = false, nil end elseif op == "governor" then if p[7] == 0 then W.titles = W.titles - 1 end elseif op == "pantheon" then W.pantheon = false else W.civic = p[2] - 1001 end end,
 	CanEndTurn = function() return true end,
 	RequestAction = function(a) REQUESTS[#REQUESTS + 1] = a
 		W.turn = W.turn + 1
@@ -118,5 +121,6 @@ Controls = {}
 for _, n in ipairs({ "StatusLabel", "CapsLabel", "ToggleButton" }) do
 	Controls[n] = { SetText = function(_, s) LABEL[n] = s end, RegisterCallback = function(_, b, f) if b == 1 then Click = f else RightClick = f end end }
 end
-ContextPtr = { SetHide = function() end, SetUpdate = function(_, f) Update = f end }
+OPEN = {}
+ContextPtr = { LookUpControl = function(_, path) return { IsHidden = function() return not OPEN[path] end } end, SetHide = function() end, SetUpdate = function(_, f) Update = f end }
 function Run(seconds) for _ = 1, seconds * 10 do Update(0.1) end end

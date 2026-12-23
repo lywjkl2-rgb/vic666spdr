@@ -120,6 +120,37 @@ def test_fills_policies_government_and_pantheon(civ):
     assert "policy" in report.summarise(events(civ))["capabilities"]
 
 
+@pytest.mark.parametrize("screen", ["GovernmentScreen", "DiplomacyActionView"])
+def test_waits_while_player_has_a_screen_open(civ, screen):
+    clicks(civ, 2)
+    run = civ.eval("Run")
+    run(5)
+    civ.execute(f'OPEN["/InGame/{screen}"] = true')
+    turn, done = civ.eval("W.turn"), len(requests(civ))
+    run(20)
+    assert (civ.eval("W.turn"), len(requests(civ))) == (turn, done)
+    assert "기다리는 중" in civ.eval("LABEL.StatusLabel")
+    civ.execute("OPEN = {}")
+    run(10)
+    assert civ.eval("W.turn") > turn
+
+
+@pytest.mark.parametrize("cost, expected", [(0, 2), (35, 1)])
+def test_swaps_policy_only_when_free(civ, cost, expected):
+    civ.execute(f"W.slots = {{[0] = 0, [1] = 1}}; W.cost = {cost}")
+    clicks(civ, 2)
+    civ.eval("Run")(10)
+    assert civ.eval("W.slots[1]") == expected
+    assert requests(civ).count("policy") == (1 if cost == 0 else 0)
+
+
+def test_places_idle_governor(civ):
+    civ.execute("W.idle = true; W.block = 10")
+    clicks(civ, 2)
+    civ.eval("Run")(10)
+    assert not civ.eval("W.idle") and civ.eval("W.turn") > 1
+
+
 def test_warrior_explores_and_stuck_unit_does_not_hang(civ):
     clicks(civ, 2)
     civ.eval("Run")(5)
