@@ -1017,3 +1017,19 @@ def test_find_log_and_cut_off_line(tmp_path):
     log.write_text('SpeedrunBot: SRBOT {"ev":"turn","turn":3,"t":1}\nSpeedrunBot: SRBOT {"ev":"tu')
     assert report.find_log(tmp_path, tmp_path / "local") == log
     assert report.parse(log.read_text()) == [{"ev": "turn", "turn": 3, "t": 1}]
+
+
+def test_simulated_wars_run_without_errors():
+    sys.path.insert(0, str(ROOT / "sim"))
+    import battle
+    code = battle.with_settings(battle.source(), {"HURT": 45})
+    results = [battle.play((code, seed, {})) for seed in range(3)]
+    assert [e for r in results for e in r["errors"]] == []
+    assert all(r["war"] > 0 and sum(v[0] for v in r["stats"].values()) > 20 for r in results)
+    assert battle.play((code, 1, {}))["turn"] == results[1]["turn"]      # the same seed gives the same war
+
+
+def test_every_tunable_setting_exists():
+    sys.path.insert(0, str(ROOT / "sim"))
+    import battle
+    battle.with_settings(battle.source(), {k: a for k, (a, b) in battle.TUNABLE.items()})
