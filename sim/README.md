@@ -2,7 +2,7 @@
 
 실제 모드(`mod/SpeedrunBot/SpeedrunBot.lua`)를 고치지 않고 그대로 읽어, 작은 지도에서 상대 수도를 두고 전쟁을 반복합니다.
 
-- `world.lua`: 육각 지도, 문명 6 피해 공식, 이동·지배 구역·회복·성벽·홍수·진급·생산, 그리고 상대의 행동
+- `world.lua`: 육각 지도, 문명 6 피해 공식, 이동·지배 구역·궁수 시야·회복·성벽·홍수·진급·생산, 그리고 상대의 행동
 - `battle.py`: 여러 판을 한꺼번에 돌려 승률을 재고 설정값을 찾는 도구
 - `colab.ipynb`: [Colab에서 열기](https://colab.research.google.com/github/lywjkl2-rgb/vic666spdr/blob/claude/nice-ritchie-ujxt87/sim/colab.ipynb)
 

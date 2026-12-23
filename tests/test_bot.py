@@ -1033,3 +1033,77 @@ def test_every_tunable_setting_exists():
     sys.path.insert(0, str(ROOT / "sim"))
     import battle
     battle.with_settings(battle.source(), {k: a for k, (a, b) in battle.TUNABLE.items()})
+
+
+def battle_scene(code=None):
+    """A simulated war with only the two cities on open ground; `Put(side, kind, x, y, damage)` adds units."""
+    sys.path.insert(0, str(ROOT / "sim"))
+    import battle
+    lua = battle.LuaRuntime()
+    lua.execute((ROOT / "tests/fake_civ.lua").read_text())
+    lua.execute((ROOT / "sim/world.lua").read_text())
+    settings = {**battle.scenario(1), "ours": 0, "theirs": 0, "rough": 0, "floods": 0, "income": 0, "ourRate": 0, "theirRate": 0, "wallTurn": 99}
+    lua.eval("SIM.setup")(1, lua.table_from(settings))
+    lua.execute((code or battle.source()) + battle.DRIVER)
+    lua.execute("""
+    CITY = Players[1]:GetCities():FindID(2)
+    for i = 0, Map.GetPlotCount() - 1 do local p = Map.GetPlotByIndex(i); if not p.city then p.wall, p.cost, p.bonus, p.feature, p.farm = nil, 1, 0, -1, -1 end end
+    SIM.war, SIM.gold, SIM.turn = true, 0, 30
+    function Put(side, kind, dx, dy, damage) local u = SIM.spawn(side, kind, CITY.x + dx, CITY.y + dy); u.damage = damage or 0; return u end
+    """)
+    return lua
+
+
+def test_archers_shoot_before_the_soldier_takes_the_city():
+    lua = battle_scene()
+    lua.execute("CITY.health = 45; Put(0, 'UNIT_WARRIOR', -1, 0); Put(0, 'UNIT_ARCHER', -2, 0); SimTurn()")
+    assert lua.eval("SIM.won")
+
+
+def test_archer_without_a_view_looks_for_one():
+    lua = battle_scene()
+    lua.execute("""
+    CITY.health = 95; Put(0, 'UNIT_WARRIOR', 1, 0); A = Put(0, 'UNIT_ARCHER', -2, 0)
+    Map.GetPlot(CITY.x - 1, CITY.y).bonus = 3
+    SimTurn()
+    """)
+    assert lua.eval("SIM.stats.city[1]") == 2      # the soldier and the archer
+
+
+def test_wounded_stay_when_the_city_is_about_to_fall():
+    lua = battle_scene()
+    lua.execute("""
+    CITY.health = 95; W1 = Put(0, 'UNIT_WARRIOR', -1, 0, 60); Put(0, 'UNIT_WARRIOR', 1, 0); Put(0, 'UNIT_ARCHER', 2, 0)
+    Put(1, 'UNIT_WARRIOR', -3, 0); X, Y = W1.x, W1.y
+    SimTurn()
+    """)
+    assert lua.eval("SIM.won") or lua.eval("W1.x == X and W1.y == Y")
+
+
+def test_explorer_does_not_step_back_from_a_flood_plain(civ):
+    civ.execute("GameInfo.Features = { [3] = { FeatureType = 'FEATURE_FLOODPLAINS' } }; for i = 0, 399 do FEATURES[(i % 20) .. ',' .. math.floor(i / 20)] = i % 20 >= 7 and 3 or nil end")
+    clicks(civ, 2)
+    civ.eval("Run")(15)
+    assert orders(civ, "explore") and not orders(civ, "evade")
+
+
+@pytest.mark.parametrize("health, stays", [(20, True), (100, False)])
+def test_does_not_leave_a_damaged_city_for_the_capital(civ, health, stays):
+    # Greece v18: with Venice nearly taken the army turned to Amsterdam, and Venice healed.
+    army(civ, 9)
+    civ.execute("W.minor = true; W.turn = 12")
+    clicks(civ, 2)
+    for _ in range(60):
+        civ.eval("Run")(1)
+        if civ.eval("W.war"):
+            break
+    assert civ.eval("W.war")
+    civ.execute(f"""
+    AddCityState(10, 6); local new = Players[2]; new.IsMajor = function() return true end
+    for i = #UNITS, 3, -1 do table.remove(UNITS, i) end
+    W.cityHP = {health}
+    """)
+    before = len(events(civ))
+    civ.eval("Run")(3)
+    left = [e for e in events(civ)[before:] if e["ev"] == "target" and e["at"] == "10,6"]
+    assert bool(left) != stays

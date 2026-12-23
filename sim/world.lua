@@ -243,6 +243,16 @@ local function moveTo(u, p)
 	end
 end
 
+-- Two plots away, hills and woods in between hide the target, unless the archer stands on a hill.
+local function sees(u, x, y)
+	local here = plotAt(u.x, u.y)
+	if here.bonus > 0 or dist(u.x, u.y, x, y) <= 1 then return true end
+	for _, n in pairs(here.near) do
+		if n.bonus == 0 and not n.wall and dist(n.x, n.y, x, y) == 1 then return true end
+	end
+	return false
+end
+
 -- ---------------------------------------------------------------- the API the bot uses
 local function members(list, get) return { Members = function() return ipairs(list) end,
 	FindID = function(_, id) for _, u in ipairs(list) do if u.id == id then return u end end end, GetNextCapturedCity = function() end,
@@ -283,7 +293,7 @@ UnitManager = {
 		if op == "promote" and u.promo then u.promo, u.level, u.damage, u.moves, u.ready = false, u.level + 1, math.max(0, u.damage - 50), 0, false end end,
 	CanStartOperation = function(u, op, _, p)
 		if u.moves <= 0 and op ~= U.FORTIFY and op ~= U.SKIP_TURN then return false end
-		if op == U.RANGE_ATTACK then return u.info.RangedCombat ~= nil and dist(u.x, u.y, p.x, p.y) <= u.info.Range end
+		if op == U.RANGE_ATTACK then return u.info.RangedCombat ~= nil and dist(u.x, u.y, p.x, p.y) <= u.info.Range and sees(u, p.x, p.y) end
 		if op == U.MOVE_TO then
 			if p.mod then return true end
 			for _, i in ipairs((reachable(u))) do if plots[i].x == p.x and plots[i].y == p.y then return true end end
@@ -420,6 +430,7 @@ local function siege(c)
 	return true
 end
 
+S.spawn = spawn
 function S.setup(seed, p)
 	math.randomseed(seed); for _ = 1, 5 do rnd() end
 	for k, v in pairs(p) do S[k] = v end
