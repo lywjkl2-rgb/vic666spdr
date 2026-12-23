@@ -11,13 +11,16 @@ local function rows(list, key)
 	return setmetatable(t, { __call = function() local i = 0; return function() i = i + 1; return list[i] end end })
 end
 GameInfo = {
-	Technologies = rows({ { TechnologyType = "TECH_POTTERY", c = 10 }, { TechnologyType = "TECH_MINING", c = 20 } }, "TechnologyType"),
+	Technologies = rows({ { TechnologyType = "TECH_POTTERY", c = 10 }, { TechnologyType = "TECH_MINING", c = 20 },
+		{ TechnologyType = "TECH_MASONRY", c = 30 }, { TechnologyType = "TECH_THE_WHEEL", c = 90 } }, "TechnologyType"),
 	Civics = rows({ { CivicType = "CIVIC_CODE_OF_LAWS", c = 5 } }, "CivicType"),
 	Units = rows({ { UnitType = "UNIT_SETTLER", FoundCity = true, FormationClass = "FORMATION_CLASS_CIVILIAN", Combat = 0 },
 		{ UnitType = "UNIT_WARRIOR", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 20, Cost = 40 },
 		{ UnitType = "UNIT_SCOUT", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 10, Cost = 30 },
 		{ UnitType = "UNIT_SPEARMAN", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 25, Cost = 65 },
 		{ UnitType = "UNIT_BATTERING_RAM", FormationClass = "FORMATION_CLASS_SUPPORT", Combat = 0, Cost = 65 } }, "UnitType"),
+	CivilizationTraits = rows({ { CivilizationType = "CIVILIZATION_ROME", TraitType = "TRAIT_ROME" } }, "CivilizationType"),
+	LeaderTraits = rows({ { LeaderType = "LEADER_TRAJAN", TraitType = "TRAIT_TRAJAN" } }, "LeaderType"),
 	UnitOperations = rows({ { T = "UNITOPERATION_PILLAGE" }, { T = "UNITOPERATION_SKIP_TURN" } }, "T"),
 	Improvements = rows({ { T = "IMPROVEMENT_FARM", PlunderType = "PLUNDER_HEAL", PlunderAmount = 50 },
 		{ T = "IMPROVEMENT_MINE", PlunderType = "PLUNDER_SCIENCE", PlunderAmount = 25 } }, "T"),
@@ -42,7 +45,7 @@ LuaEvents = { SpeedrunBot_ClosePopups = function() POPUPS_CLOSED = POPUPS_CLOSED
 UnitOperationMoveModifiers = { ATTACK = 16, MOVE_IGNORE_UNEXPLORED_DESTINATION = 64 }
 CombatTypes = { RANGED = 1 }
 CombatResultParameters = { ATTACKER = 1, DEFENDER = 2, DAMAGE_TO = 3, FINAL_DAMAGE_TO = 4, MAX_HIT_POINTS = 5, ID = 6 }
-UnitCommandTypes = { PROMOTE = "promote", PARAM_PROMOTION_TYPE = 1 }
+UnitCommandTypes = { PROMOTE = "promote", UPGRADE = "upgrade", PARAM_PROMOTION_TYPE = 1 }
 UnitCommandResults = { PROMOTIONS = 1 }
 MilitaryFormationTypes = { STANDARD_MILITARY_FORMATION = 0 }
 UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", PARAM_MODIFIERS = "mod", PARAM_FLAGS = "flags", RANGE_ATTACK = "range", FOUND_CITY = "found", MOVE_TO = "move", FORTIFY = "fortify", SKIP_TURN = "skip" }
@@ -121,7 +124,7 @@ function P:GetGovernors() return { CanAppoint = function() return W.titles > 0 e
 	GetGovernor = function() return { GetAssignedCity = function() return W.governed and CITIES[1] or nil end } end } end
 function P:GetReligion() return { CanCreatePantheon = function() return W.pantheon end } end
 function P:IsMajor() return true end
-function P:GetDiplomacy() return { IsAtWarWith = function(_, id) return id == 1 and W.war end } end
+function P:GetDiplomacy() return { IsAtWarWith = function(_, id) return id == 1 and W.war or id == 2 and W.war2 end } end
 Players = { [0] = P }
 ALIVE = { P }
 PlayerManager = { GetAlive = function() return ALIVE end }
@@ -151,6 +154,19 @@ function AddEnemy(x, y)
 	function e:GetUnits() return members(ENEMY_UNITS) end
 	Players[1] = e
 	ALIVE = { P, e }
+end
+-- A city-state, player 2, next to the enemy of AddEnemy.
+function AddCityState(x, y)
+	local c = { GetX = function() return x end, GetY = function() return y end, IsOriginalCapital = function() return true end,
+		GetDistrictID = function() return 7 end }
+	Players[2] = { GetID = function() return 2 end, IsMajor = function() return false end,
+		GetInfluence = function() return { GetSuzerain = function() return -1 end } end,
+		GetDistricts = function() return { FindID = function() return { IsUnderSiege = function() return false end,
+			GetDefenseStrength = function() return 20 end, GetDamage = function() return 0 end,
+			GetMaxDamage = function(_, kind) return kind == 1 and 0 or 200 end } end } end,
+		GetCities = function() return members({ c }) end, GetUnits = function() return members({}) end }
+	PlayerConfigurations[2] = { GetCivilizationTypeName = function() return "CIVILIZATION_BOLOGNA" end }
+	ALIVE[#ALIVE + 1] = Players[2]
 end
 local function declare()
 	W.warCalls = W.warCalls + 1
@@ -182,7 +198,7 @@ local DIRS = { [0] = { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { -1, -
 function Map.GetAdjacentPlot(x, y, dir) return Map.GetPlot(x + DIRS[dir][1], y + DIRS[dir][2]) end
 UI = {
 	RequestPlayerOperation = function(_, op, p) REQUESTS[#REQUESTS + 1] = op
-		if op == "research" then W.tech = p[1] - 1001 elseif op == "war" then declare() elseif op == "assign" then W.assigned = p[9]; if p[9] == 1 then W.idle, W.block = false, nil end elseif op == "governor" then if p[7] == 0 then W.titles = W.titles - 1 end elseif op == "pantheon" then W.pantheon = false else W.civic = p[2] - 1001 end end,
+		if op == "research" then W.tech = p[1] - 1001 elseif op == "war" then if p[10] == 2 then W.war2 = true else declare() end elseif op == "assign" then W.assigned = p[9]; if p[9] == 1 then W.idle, W.block = false, nil end elseif op == "governor" then if p[7] == 0 then W.titles = W.titles - 1 end elseif op == "pantheon" then W.pantheon = false else W.civic = p[2] - 1001 end end,
 	CanEndTurn = function() return true end,
 	RequestAction = function(a, p) REQUESTS[#REQUESTS + 1] = a
 		if W.frozen and not (p and p.REASON == "UserForced" and not W.noForce) then return end
@@ -207,8 +223,8 @@ UnitManager = {
 		for dir = 0, 5 do local p = Map.GetAdjacentPlot(u.x, u.y, dir)
 			if p and not p.IsImpassable() and not (OWNED[p.GetX() .. "," .. p.GetY()] and not W.war) then out[#out + 1] = p.GetIndex() end end
 		return out end,
-	CanStartCommand = function(u) return u.promo, { { 77 } } end,
-	RequestCommand = function(u, op, p) REQUESTS[#REQUESTS + 1] = op; u.promo = false; u.got = p[1] end,
+	CanStartCommand = function(u, op) if op == "upgrade" then return u.old or false end return u.promo, { { 77 } } end,
+	RequestCommand = function(u, op, p) REQUESTS[#REQUESTS + 1] = op; if op == "upgrade" then u.old = false return end u.promo = false; u.got = p[1] end,
 	CanStartOperation = function(u, op)
 		if W.frozen then return false end
 		if op ~= "found" then return true end

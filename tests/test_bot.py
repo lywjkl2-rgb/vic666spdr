@@ -424,6 +424,88 @@ def test_builds_a_ram_against_walls(civ):
     assert [e["item"] for e in events(civ) if e["ev"] == "production"] == ["UNIT_BATTERING_RAM"]
 
 
+def test_takes_the_city_on_the_way_to_a_far_capital(civ):
+    # Arabia: marched past two city-states towards Paris for 17 turns.
+    army(civ, 9)
+    civ.execute("UNITS[1].x, UNITS[1].y = 0, 0; AddEnemy(11, 19); AddCityState(9, 14); W.turn = 24")
+    clicks(civ, 2)
+    civ.eval("Run")(40)
+    assert next(e for e in events(civ) if e["ev"] == "target")["at"] == "9,14"
+    assert civ.eval("W.war2") and not civ.eval("W.war")
+    assert report.summarise(events(civ))["errors"] == []
+
+
+@pytest.mark.parametrize("walls, target", [(0, "10,15"), (100, "6,14")])
+def test_turns_to_an_open_city_when_the_capital_has_walls(civ, walls, target):
+    army(civ, 9)
+    civ.execute(f"AddCityState(6, 14); W.turn = 8; W.walls = {walls}")
+    clicks(civ, 2)
+    civ.eval("Run")(4)
+    assert next(e for e in events(civ) if e["ev"] == "target")["at"] == target
+
+
+def test_first_attackers_wait_for_the_others(civ):
+    # Mongolia: one warrior a turn hit the city for 23, which healed 20.
+    army(civ, 9)
+    place(civ, (8, 14), (9, 13), *[(i, 7) for i in range(4)])
+    civ.execute("W.war = true")
+    clicks(civ, 2)
+    civ.eval("Run")(40)
+    storm = next(e for e in events(civ) if e["ev"] == "storm")
+    first = next(e for e in orders(civ, "attack") if e["city"])
+    assert storm["units"] >= 4 and first["t"] >= storm["t"]
+    assert len([e for e in orders(civ, "attack") if e["turn"] <= first["turn"] + 1]) >= 3
+
+
+def test_ram_at_home_does_not_help_against_new_walls(civ):
+    # Mongolia: with the ram 14 tiles away the army stood in front of the walls for 15 turns.
+    army(civ, 6)
+    place(civ, *AT_RALLY)
+    civ.execute("W.war, W.lossy = true, true; WALLS['1,1'], WALLS['1,0'], WALLS['0,1'] = true, true, true")
+    clicks(civ, 2)
+    civ.eval("Run")(4)
+    civ.execute("W.walls = 100; AddUnit(50, 'UNIT_BATTERING_RAM', 0, 0)")
+    civ.eval("Run")(4)
+    assert [e["assault"] for e in events(civ) if e["ev"] == "phase"] == [True, False]
+
+
+def test_ram_walks_alone_where_it_is_safe(civ):
+    army(civ, 8)
+    place(civ, *AT_RALLY, (5, 10), (5, 12))
+    civ.execute("W.war, W.walls = true, 100; AddUnit(50, 'UNIT_BATTERING_RAM', 1, 5)")
+    clicks(civ, 2)
+    civ.eval("Run")(60)
+    assert orders(civ, "escort")[0]["x"] == 1 and orders(civ, "attack")
+
+
+@pytest.mark.parametrize("turn, item", [(10, "UNIT_WARRIOR"), (28, "UNIT_BATTERING_RAM")])
+def test_brings_a_ram_when_walls_are_due(civ, turn, item):
+    army(civ, 5)
+    civ.execute(f"W.turn = {turn}")
+    clicks(civ, 2)
+    civ.eval("Run")(8)
+    assert next(e for e in events(civ) if e["ev"] == "production")["item"] == item
+
+
+def test_upgrades_units(civ):
+    civ.execute("UNITS[2].old = true")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    assert len([e for e in events(civ) if e["ev"] == "upgrade"]) == 1
+
+
+@pytest.mark.parametrize("cavalry, second", [(True, "TECH_THE_WHEEL"), (False, "TECH_MASONRY")])
+def test_cavalry_civ_goes_for_chariots(civ, cavalry, second):
+    if cavalry:
+        civ.execute("GameInfo.Units.UNIT_SPEARMAN.TraitType = 'TRAIT_ROME'; GameInfo.Units.UNIT_SPEARMAN.PromotionClass = 'PROMOTION_CLASS_LIGHT_CAVALRY'")
+    civ.execute("""local get = Players[0].GetTechs
+        function Players.x() end; Players[0].GetTechs = function(p) local t = get(p)
+            t.HasTech = function(_, i) return i == 1 end; return t end""")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    assert next(e for e in events(civ) if e["ev"] == "research")["item"] == second
+
+
 def test_explorers_spread_out(civ):
     civ.execute("for i = 20, 23 do AddUnit(i, 'UNIT_WARRIOR', 6, 6) end")
     clicks(civ, 2)
