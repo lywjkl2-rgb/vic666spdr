@@ -1,7 +1,8 @@
 -- Minimal stand-in for the parts of Civ VI's UI-context API the bot calls.
 -- It checks the bot's logic, NOT that the real game behaves the same way.
 LOG, REQUESTS, LABEL = {}, {}, {}
-W = { turn = 1, active = true, tech = -1, civic = -1, techs = {}, block = nil, breakResearch = false }
+W = { turn = 1, active = true, tech = -1, civic = -1, techs = {}, block = nil, breakResearch = false,
+	slots = {}, gov = 0, govOpen = false, pantheon = false, titles = 0, buildDrops = 0, stuck = false }
 print = function(s) LOG[#LOG + 1] = s end
 local function rows(list, key)
 	local t = {}
@@ -14,14 +15,21 @@ GameInfo = {
 	Units = rows({ { UnitType = "UNIT_SETTLER", FoundCity = true, FormationClass = "FORMATION_CLASS_CIVILIAN", Combat = 0 },
 		{ UnitType = "UNIT_WARRIOR", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 20 } }, "UnitType"),
 	Buildings = rows({ { BuildingType = "BUILDING_MONUMENT" } }, "BuildingType"),
+	Policies = rows({ { PolicyType = "POLICY_DISCIPLINE", GovernmentSlotType = "SLOT_MILITARY" },
+		{ PolicyType = "POLICY_GOD_KING", GovernmentSlotType = "SLOT_ECONOMIC" },
+		{ PolicyType = "POLICY_URBAN_PLANNING", GovernmentSlotType = "SLOT_ECONOMIC" } }, "PolicyType"),
+	GovernmentSlots = { [0] = { GovernmentSlotType = "SLOT_MILITARY" }, [1] = { GovernmentSlotType = "SLOT_ECONOMIC" } },
+	Governments = rows({ { GovernmentType = "GOVERNMENT_CHIEFDOM" }, { GovernmentType = "GOVERNMENT_OLIGARCHY" } }, "GovernmentType"),
+	Governors = rows({ { GovernorType = "GOVERNOR_THE_RESOURCE_MANAGER" } }, "GovernorType"),
+	Beliefs = rows({ { BeliefType = "BELIEF_GOD_OF_THE_FORGE", BeliefClassType = "BELIEF_CLASS_PANTHEON" } }, "BeliefType"),
 	Difficulties = { [7] = { DifficultyType = "DIFFICULTY_DEITY" } },
 	GameSpeeds = { [1] = { GameSpeedType = "GAMESPEED_ONLINE" } },
 }
 Locale = { Lookup = function(s) return s end }
-PlayerOperations = { PARAM_TECH_TYPE = 1, PARAM_CIVIC_TYPE = 2, PARAM_INSERT_MODE = 3, VALUE_EXCLUSIVE = 4, RESEARCH = "research", PROGRESS_CIVIC = "civic" }
+PlayerOperations = { PARAM_TECH_TYPE = 1, PARAM_CIVIC_TYPE = 2, PARAM_INSERT_MODE = 3, VALUE_EXCLUSIVE = 4, PARAM_BELIEF_TYPE = 6, PARAM_GOVERNOR_TYPE = 7, APPOINT_GOVERNOR = "governor", FOUND_PANTHEON = "pantheon", RESEARCH = "research", PROGRESS_CIVIC = "civic" }
 CityOperationTypes = { PARAM_UNIT_TYPE = 1, PARAM_BUILDING_TYPE = 2, PARAM_INSERT_MODE = 3, PARAM_MILITARY_FORMATION_TYPE = 5, VALUE_EXCLUSIVE = 4, BUILD = "build" }
 MilitaryFormationTypes = { STANDARD_MILITARY_FORMATION = 0 }
-UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", FOUND_CITY = "found", MOVE_TO = "move", AUTOMATE_EXPLORE = "explore", FORTIFY = "fortify", SKIP_TURN = "skip" }
+UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", FOUND_CITY = "found", MOVE_TO = "move", FORTIFY = "fortify", SKIP_TURN = "skip" }
 EndTurnBlockingTypes = { NO_ENDTURN_BLOCKING = 0, ENDTURN_BLOCKING_PANTHEON = 9 }
 ActionTypes = { ACTION_ENDTURN = "end" }
 Mouse = { eLClick = 1, eRClick = 2 }
@@ -64,28 +72,37 @@ function P:GetTechs()
 		CanResearch = function() return true end, GetScienceYield = function() return 2.5 end,
 		GetResearchCost = function(_, i) return GameInfo.Technologies[i].c end } end
 function P:GetCulture() return { GetProgressingCivic = function() return W.civic end, HasCivic = function() return false end,
-	CanProgress = function() return true end, GetCultureCost = function() return 5 end, GetCultureYield = function() return 1 end } end
+	CanProgress = function() return true end, GetCultureCost = function() return 5 end, GetCultureYield = function() return 1 end,
+	GetNumPolicySlots = function() return W.slots[0] and 2 or 0 end, GetSlotPolicy = function(_, i) return W.slots[i] end,
+	GetSlotType = function(_, i) return i end, IsPolicyUnlocked = function() return true end, IsPolicyObsolete = function() return false end,
+	RequestPolicyChanges = function(_, _, add) REQUESTS[#REQUESTS + 1] = "policy"
+		for slot, hash in pairs(add) do W.slots[slot] = hash - 1001 end end,
+	GetCurrentGovernment = function() return W.gov end, IsGovernmentUnlocked = function() return W.govOpen end,
+	RequestChangeGovernment = function(_, hash) REQUESTS[#REQUESTS + 1] = "government"; W.gov = hash - 1001 end } end
+function P:GetGovernors() return { CanAppoint = function() return W.titles > 0 end, HasGovernor = function() return false end } end
+function P:GetReligion() return { CanCreatePantheon = function() return W.pantheon end } end
 Players = { [0] = P }
 PlayerManager = { GetAlive = function() return { P } end }
-PlayersVisibility = { [0] = { IsRevealed = function() return true end } }
+PlayersVisibility = { [0] = { IsRevealed = function(_, x) return x < 12 end } }
 PlayerConfigurations = { [0] = { GetCivilizationTypeName = function() return "CIVILIZATION_ROME" end,
 	GetLeaderTypeName = function() return "LEADER_TRAJAN" end, GetHandicapTypeID = function() return 7 end } }
 GameConfiguration = { GetGameSpeedType = function() return 1 end }
 Options = { GetAppOption = function() return 0 end }
-Game = { GetLocalPlayer = function() return 0 end, GetCurrentGameTurn = function() return W.turn end }
+Game = { GetReligion = function() return { IsInSomePantheon = function() return false end } end, GetLocalPlayer = function() return 0 end, GetCurrentGameTurn = function() return W.turn end }
 Map = { GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlotByIndex = function(i)
 	return { GetX = function() return i % 20 end, GetY = function() return math.floor(i / 20) end, IsWater = function() return false end,
 		IsImpassable = function() return false end, GetOwner = function() return -1 end, IsFreshWater = function() return false end } end }
 UI = {
 	RequestPlayerOperation = function(_, op, p) REQUESTS[#REQUESTS + 1] = op
-		if op == "research" then W.tech = p[1] else W.civic = p[2] end end,
+		if op == "research" then W.tech = p[1] - 1001 elseif op == "governor" then if p[7] == 0 then W.titles = W.titles - 1 end elseif op == "pantheon" then W.pantheon = false else W.civic = p[2] - 1001 end end,
 	CanEndTurn = function() return true end,
 	RequestAction = function(a) REQUESTS[#REQUESTS + 1] = a
 		W.turn = W.turn + 1
 		for _, u in ipairs(UNITS) do u.ready = true end
 		Fire("LocalPlayerTurnBegin") end,
 }
-CityManager = { RequestOperation = function(c, _, p) REQUESTS[#REQUESTS + 1] = "build"; c.prod = p[1] or p[2] end }
+CityManager = { RequestOperation = function(c, _, p) REQUESTS[#REQUESTS + 1] = "build"
+	if W.buildDrops > 0 then W.buildDrops = W.buildDrops - 1 else c.prod = p[1] or p[2] end end }
 UnitManager = {
 	CanStartOperation = function(u, op)
 		if op ~= "found" then return true end
@@ -93,8 +110,7 @@ UnitManager = {
 		return true end,
 	RequestOperation = function(u, op, p) REQUESTS[#REQUESTS + 1] = op
 		if op == "found" then addCity(u.x, u.y); for i, v in ipairs(UNITS) do if v == u then table.remove(UNITS, i) break end end
-		elseif op == "move" then u.x, u.y = p.x, p.y
-		elseif op == "explore" then u.x = u.x + 1; u.ready = false
+		elseif op == "move" then if not W.stuck then u.x, u.y = p.x, p.y; u.ready = u.id == 3 end
 		else u.ready = false end end,
 }
 NotificationManager = { GetFirstEndTurnBlocking = function() return W.block or 0 end }

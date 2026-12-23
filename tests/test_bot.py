@@ -43,8 +43,8 @@ def test_advise_shows_moves_and_never_acts(civ):
     civ.eval("Run")(5)
     assert requests(civ) == []
     text = civ.eval("LABEL.StatusLabel")
-    assert "Research: TECH_MINING" in text
-    assert "UNIT_SETTLER: found_city" in text
+    assert "연구: TECH_MINING" in text
+    assert "UNIT_SETTLER: 도시 건설" in text
 
 
 def test_auto_plays_turns(civ):
@@ -91,6 +91,44 @@ def test_second_settler_moves_then_founds(civ):
     civ.execute('AddUnit(3, "UNIT_SETTLER", 6, 6)')
     civ.eval("Run")(5)
     assert civ.eval("#CITIES") == 2
+
+
+def test_dropped_production_is_retried(civ):
+    civ.execute("W.buildDrops = 2")
+    clicks(civ, 2)
+    civ.eval("Run")(10)
+    assert "production" in report.summarise(events(civ))["capabilities"]
+
+
+def test_rejected_production_asks_player_and_is_not_marked_ok(civ):
+    civ.execute("W.buildDrops = 99; W.block = 9")
+    clicks(civ, 2)
+    civ.eval("Run")(20)
+    assert "생산 명령이 적용되지 않음" in civ.eval("LABEL.StatusLabel")
+    civ.execute("CITIES[1].prod = 424242")  # the player picks something else
+    civ.eval("Run")(3)
+    assert "production" not in report.summarise(events(civ))["capabilities"]
+
+
+def test_fills_policies_government_and_pantheon(civ):
+    civ.execute("W.slots = {[0] = -1, [1] = -1}; W.govOpen = true; W.pantheon = true; W.titles = 1")
+    clicks(civ, 2)
+    civ.eval("Run")(10)
+    assert (civ.eval("W.slots[0]"), civ.eval("W.slots[1]")) == (0, 2)
+    assert civ.eval("W.gov") == 1 and not civ.eval("W.pantheon")
+    assert civ.eval("W.titles") == 0
+    assert "policy" in report.summarise(events(civ))["capabilities"]
+
+
+def test_warrior_explores_and_stuck_unit_does_not_hang(civ):
+    clicks(civ, 2)
+    civ.eval("Run")(5)
+    assert civ.eval("UNITS[1].x") > 6
+    civ.execute("W.stuck = true")
+    turn = civ.eval("W.turn")
+    civ.eval("Run")(30)
+    assert civ.eval("W.turn") > turn + 1
+    assert any(e["ev"] == "move_failed" for e in events(civ))
 
 
 def test_blocked_turn_is_reported_not_ended(civ):

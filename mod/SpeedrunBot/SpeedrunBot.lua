@@ -7,12 +7,25 @@ local TICK_SECONDS = 0.25          -- pause between orders, lets the game core c
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
 local TARGET_CITIES = 3
-local EXPLORERS = 2
+local RETRY_SECONDS = 1.5          -- wait this long for an order to take effect
+local MAX_ATTEMPTS = 4             -- then ask the player
+local EXPLORE_RADII = { 4, 10 }    -- look nearby first, then further away
 local MIN_CITY_DISTANCE = 4
 local SETTLE_SEARCH_RADIUS = 7
 
 local TECH_PRIORITY = { "TECH_MINING", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING" }
 local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_MILITARY_TRADITION" }
+local POLICY_PRIORITY = { "POLICY_URBAN_PLANNING", "POLICY_AGOGE", "POLICY_CONSCRIPTION", "POLICY_DISCIPLINE" }
+local GOVERNMENT_PRIORITY = { "GOVERNMENT_OLIGARCHY", "GOVERNMENT_CLASSICAL_REPUBLIC", "GOVERNMENT_AUTOCRACY" }
+local GOVERNOR_PRIORITY = { "GOVERNOR_THE_RESOURCE_MANAGER", "GOVERNOR_THE_EDUCATOR", "GOVERNOR_THE_DEFENDER" }
+local PANTHEON_PRIORITY = { "BELIEF_GOD_OF_THE_FORGE", "BELIEF_RELIGIOUS_SETTLEMENTS" }
+
+-- On-screen text. Logs keep the English keys.
+local TEXT = {
+	tick = "모드", advise = "추천", found_city = "도시 건설", research = "연구", civic = "제도",
+	production = "생산", policy = "정책", move = "이동", end_turn = "턴 종료",
+	explore = "탐험", fortify = "방어 태세", skip = "턴 넘기기",
+}
 
 local OFF, ADVISE, AUTO = "OFF", "ADVISE", "AUTO"
 local ADVISE_SECONDS = 1.0         -- how often the advice is refreshed
@@ -24,14 +37,14 @@ local m_sinceTick = 0
 local m_turnStart = 0
 local m_endTurnAt = nil
 local m_unitOrders = {}            -- unitID -> orders given this turn
-local m_cityOrders = {}            -- cityID -> production requests this turn
-local m_explorers = {}             -- unitID -> true
+local m_asked = {}                 -- decision key -> { n = attempts, at = time, what = item } this turn
+local m_badPlots = {}              -- plots a unit failed to move to this turn
+local m_problem = nil              -- last failure, shown on screen
 local m_seenErrors = {}
 local m_lastBlock = nil
-local m_researchAsked, m_civicAsked = false, false
 
 -- What has been seen to WORK (state really changed), not merely requested.
-local CAP_ORDER = { "tick", "advise", "found_city", "research", "civic", "production", "move", "end_turn" }
+local CAP_ORDER = { "tick", "advise", "found_city", "research", "civic", "production", "policy", "move", "end_turn" }
 local m_caps = {}
 
 ------------------------------------------------------------------ logging
@@ -63,12 +76,13 @@ local function Try(name, fn)
 	if not m_seenErrors[key] then
 		m_seenErrors[key] = true
 		Log("error", { where = name, msg = result })
+		m_problem = name .. ": " .. tostring(result):sub(-90)
 	end
 	return nil
 end
 
 local function SetStatus(text)
-	Try("ui_status", function() Controls.StatusLabel:SetText(text) end)
+	Try("ui_status", function() Controls.StatusLabel:SetText(m_problem and (text .. "[NEWLINE]! " .. m_problem) or text) end)
 end
 
 local function Confirm(cap)
@@ -77,7 +91,7 @@ local function Confirm(cap)
 	Log("capability", { name = cap })
 	local shown = {}
 	for _, name in ipairs(CAP_ORDER) do
-		shown[#shown + 1] = name .. (m_caps[name] and "=OK" or "=?")
+		shown[#shown + 1] = TEXT[name] .. (m_caps[name] and "=OK" or "=?")
 	end
 	Try("ui_caps", function() Controls.CapsLabel:SetText(table.concat(shown, "  ")) end)
 end
@@ -92,6 +106,33 @@ local function CountCities(player)
 end
 
 local function UnitInfo(unit) return GameInfo.Units[unit:GetUnitType()] end
+
+-- May we (re)issue this decision now? Counts attempts and spaces them out.
+local function MayAsk(key)
+	local a = m_asked[key]
+	if not a then
+		a = { n = 0, at = -1000 }
+		m_asked[key] = a
+	end
+	if a.n >= MAX_ATTEMPTS or m_clock - a.at < RETRY_SECONDS then return false end
+	a.n, a.at = a.n + 1, m_clock
+	return true, a
+end
+
+local function Waiting()
+	for _, a in pairs(m_asked) do
+		if not a.done and a.n < MAX_ATTEMPTS then return true end
+	end
+	return false
+end
+
+-- The state now matches what we asked for.
+local function Landed(key, value, cap)
+	local a = m_asked[key]
+	if not a then return end
+	if a.what == value then Confirm(cap) end
+	a.done = true
+end
 
 local function PickByPriority(rows, priority, allowed, cost)
 	for _, name in ipairs(priority) do
@@ -124,38 +165,148 @@ local function PlanCivic(player)
 end
 
 local function DoResearch(player)
-	local techs = player:GetTechs()
-	if techs:GetResearchingTech() ~= -1 then
-		if m_researchAsked then Confirm("research") end
-		return false
-	end
-	if m_researchAsked then return false end
+	local current = player:GetTechs():GetResearchingTech()
+	if current ~= -1 then Landed("research", current, "research"); return false end
 	local row = PlanResearch(player)
 	if not row then return false end
+	local may, ask = MayAsk("research")
+	if not may then return false end
+	ask.what = row.Index
 	local p = {}
 	p[PlayerOperations.PARAM_TECH_TYPE] = row.Hash
 	p[PlayerOperations.PARAM_INSERT_MODE] = PlayerOperations.VALUE_EXCLUSIVE
-	m_researchAsked = true
 	UI.RequestPlayerOperation(Me(), PlayerOperations.RESEARCH, p)
-	Log("research", { item = row.TechnologyType })
+	Log("research", { item = row.TechnologyType, try = ask.n })
 	return true
 end
 
 local function DoCivic(player)
-	local culture = player:GetCulture()
-	if culture:GetProgressingCivic() ~= -1 then
-		if m_civicAsked then Confirm("civic") end
-		return false
-	end
-	if m_civicAsked then return false end
+	local current = player:GetCulture():GetProgressingCivic()
+	if current ~= -1 then Landed("civic", current, "civic"); return false end
 	local row = PlanCivic(player)
 	if not row then return false end
+	local may, ask = MayAsk("civic")
+	if not may then return false end
+	ask.what = row.Index
 	local p = {}
 	p[PlayerOperations.PARAM_CIVIC_TYPE] = row.Hash
 	p[PlayerOperations.PARAM_INSERT_MODE] = PlayerOperations.VALUE_EXCLUSIVE
-	m_civicAsked = true
 	UI.RequestPlayerOperation(Me(), PlayerOperations.PROGRESS_CIVIC, p)
-	Log("civic", { item = row.CivicType })
+	Log("civic", { item = row.CivicType, try = ask.n })
+	return true
+end
+
+------------------------------------------------------------------ government, policies, pantheon
+-- Policies for the empty slots only: { slotIndex -> policy row }.
+local function PlanPolicies(player)
+	local culture = player:GetCulture()
+	local used, picks, any = {}, {}, false
+	local slots = culture:GetNumPolicySlots()
+	for i = 0, slots - 1 do used[culture:GetSlotPolicy(i)] = true end
+	for i = 0, slots - 1 do
+		if culture:GetSlotPolicy(i) == -1 then
+			local slot = GameInfo.GovernmentSlots[culture:GetSlotType(i)].GovernmentSlotType
+			local row = PickByPriority(GameInfo.Policies, POLICY_PRIORITY,
+				function(r)
+					return not used[r.Index] and culture:IsPolicyUnlocked(r.Index)
+						and not culture:IsPolicyObsolete(r.Index)
+						and (r.GovernmentSlotType == slot or slot == "SLOT_WILDCARD")
+				end,
+				function(r) return r.Index end)
+			if row then used[row.Index] = true; picks[i] = row; any = true end
+		end
+	end
+	return any and picks or nil
+end
+
+local function DoPolicies(player)
+	local picks = PlanPolicies(player)
+	if not picks then
+		if m_asked.policy then Confirm("policy"); m_asked.policy.done = true end
+		return false
+	end
+	local may, ask = MayAsk("policy")
+	if not may then return false end
+	local add, names = {}, {}
+	for slot, row in pairs(picks) do
+		add[slot] = row.Hash
+		names[#names + 1] = row.PolicyType
+	end
+	player:GetCulture():RequestPolicyChanges({}, add)
+	Log("policy", { items = table.concat(names, " "), try = ask.n })
+	return true
+end
+
+local function PlanGovernment(player)
+	local culture = player:GetCulture()
+	local current = GameInfo.Governments[culture:GetCurrentGovernment()]
+	if current and current.GovernmentType ~= "GOVERNMENT_CHIEFDOM" then return nil end
+	for _, name in ipairs(GOVERNMENT_PRIORITY) do
+		local row = GameInfo.Governments[name]
+		if row and culture:IsGovernmentUnlocked(row.Hash) then return row end
+	end
+end
+
+local function DoGovernment(player)
+	local row = PlanGovernment(player)
+	if not row then
+		if m_asked.government then m_asked.government.done = true end
+		return false
+	end
+	local may, ask = MayAsk("government")
+	if not may then return false end
+	player:GetCulture():RequestChangeGovernment(row.Hash)
+	Log("government", { item = row.GovernmentType, try = ask.n })
+	return true
+end
+
+local function PlanPantheon(player)
+	if not player:GetReligion():CanCreatePantheon() then return nil end
+	return PickByPriority(GameInfo.Beliefs, PANTHEON_PRIORITY,
+		function(r)
+			return r.BeliefClassType == "BELIEF_CLASS_PANTHEON" and not Game.GetReligion():IsInSomePantheon(r.Index)
+		end,
+		function(r) return r.Index end)
+end
+
+local function DoPantheon(player)
+	local row = PlanPantheon(player)
+	if not row then
+		if m_asked.pantheon then m_asked.pantheon.done = true end
+		return false
+	end
+	local may, ask = MayAsk("pantheon")
+	if not may then return false end
+	local p = {}
+	p[PlayerOperations.PARAM_BELIEF_TYPE] = row.Hash
+	p[PlayerOperations.PARAM_INSERT_MODE] = PlayerOperations.VALUE_EXCLUSIVE
+	UI.RequestPlayerOperation(Me(), PlayerOperations.FOUND_PANTHEON, p)
+	Log("pantheon", { item = row.BeliefType, try = ask.n })
+	return true
+end
+
+-- Appoints a new governor. Promoting and placing them is still up to the player.
+local function PlanGovernor(player)
+	local governors = player:GetGovernors()
+	if not governors:CanAppoint() then return nil end
+	for _, name in ipairs(GOVERNOR_PRIORITY) do
+		local row = GameInfo.Governors[name]
+		if row and not governors:HasGovernor(row.Hash) then return row end
+	end
+end
+
+local function DoGovernor(player)
+	local row = PlanGovernor(player)
+	if not row then
+		if m_asked.governor then m_asked.governor.done = true end
+		return false
+	end
+	local may, ask = MayAsk("governor")
+	if not may then return false end
+	local p = {}
+	p[PlayerOperations.PARAM_GOVERNOR_TYPE] = ask.n % 2 == 1 and row.Index or row.Hash
+	UI.RequestPlayerOperation(Me(), PlayerOperations.APPOINT_GOVERNOR, p)
+	Log("governor", { item = row.GovernorType, try = ask.n })
 	return true
 end
 
@@ -187,24 +338,30 @@ end
 
 local function DoProduction(player)
 	for _, city in player:GetCities():Members() do
-		local id = city:GetID()
+		local key = "city" .. city:GetID()
 		local queue = city:GetBuildQueue()
-		if queue:GetCurrentProductionTypeHash() ~= 0 then
-			if m_cityOrders[id] then Confirm("production") end
-		elseif not m_cityOrders[id] then
-			m_cityOrders[id] = true
+		local current = queue:GetCurrentProductionTypeHash()
+		if current ~= 0 then
+			Landed(key, current, "production")
+		else
 			local row, kind = PlanProduction(player, queue)
-			if row then
+			local may, ask = MayAsk(key)
+			if may and not row then
+				m_problem = "생산: 가능한 항목을 찾지 못함"
+				Log("production_none", { city = city:GetID() })
+			elseif may then
+				ask.what = row.Hash
 				local p = {}
-				if kind == "unit" then
-					p[CityOperationTypes.PARAM_UNIT_TYPE] = row.Hash
-					p[CityOperationTypes.PARAM_MILITARY_FORMATION_TYPE] = MilitaryFormationTypes.STANDARD_MILITARY_FORMATION
-				else
-					p[CityOperationTypes.PARAM_BUILDING_TYPE] = row.Hash
+				if kind == "unit" then p[CityOperationTypes.PARAM_UNIT_TYPE] = row.Hash
+				else p[CityOperationTypes.PARAM_BUILDING_TYPE] = row.Hash end
+				-- Alternate between the two request forms until one is accepted.
+				if ask.n % 2 == 1 then
+					p[CityOperationTypes.PARAM_INSERT_MODE] = CityOperationTypes.VALUE_EXCLUSIVE
 				end
-				p[CityOperationTypes.PARAM_INSERT_MODE] = CityOperationTypes.VALUE_EXCLUSIVE
+				local item = row.UnitType or row.BuildingType
+				if ask.n == MAX_ATTEMPTS then m_problem = "생산 명령이 적용되지 않음: " .. item end
 				CityManager.RequestOperation(city, CityOperationTypes.BUILD, p)
-				Log("production", { city = id, item = row.UnitType or row.BuildingType })
+				Log("production", { city = city:GetID(), item = item, try = ask.n })
 				return true
 			end
 		end
@@ -234,7 +391,7 @@ local function FindCitySite(unit)
 		local plot = Map.GetPlotByIndex(i)
 		local x, y = plot:GetX(), plot:GetY()
 		local d = Map.GetPlotDistance(ux, uy, x, y)
-		if d > 0 and d <= SETTLE_SEARCH_RADIUS and vis:IsRevealed(x, y)
+		if d > 0 and d <= SETTLE_SEARCH_RADIUS and not m_badPlots[x .. "," .. y] and vis:IsRevealed(x, y)
 			and not plot:IsWater() and not plot:IsImpassable()
 			and (plot:GetOwner() == -1 or plot:GetOwner() == Me()) then
 			local free = true
@@ -250,6 +407,38 @@ local function FindCitySite(unit)
 	return best
 end
 
+-- Nearest revealed land plot that borders the most unexplored plots.
+local function FindExplorePlot(unit)
+	local ux, uy = unit:GetX(), unit:GetY()
+	local vis = PlayersVisibility[Me()]
+	for _, radius in ipairs(EXPLORE_RADII) do
+		local open, dark = {}, {}
+		for i = 0, Map.GetPlotCount() - 1 do
+			local plot = Map.GetPlotByIndex(i)
+			local x, y = plot:GetX(), plot:GetY()
+			local d = Map.GetPlotDistance(ux, uy, x, y)
+			if d <= radius + 2 then
+				if not vis:IsRevealed(x, y) then
+					dark[#dark + 1] = { x, y }
+				elseif d > 0 and d <= radius and not m_badPlots[x .. "," .. y]
+					and not plot:IsWater() and not plot:IsImpassable() then
+					open[#open + 1] = { x = x, y = y, d = d }
+				end
+			end
+		end
+		local best, bestScore
+		for _, o in ipairs(open) do
+			local gain = 0
+			for _, k in ipairs(dark) do
+				if Map.GetPlotDistance(o.x, o.y, k[1], k[2]) <= 2 then gain = gain + 1 end
+			end
+			local score = gain - 2 * o.d
+			if gain > 0 and (not best or score > bestScore) then best, bestScore = o, score end
+		end
+		if best then return best.x, best.y end
+	end
+end
+
 local function CanOrder(unit, op, params)
 	if params then return UnitManager.CanStartOperation(unit, op, nil, params) end
 	return UnitManager.CanStartOperation(unit, op, nil)
@@ -257,33 +446,31 @@ end
 
 local m_pendingMove = nil
 
+local function PlanMove(unit, name, x, y)
+	if not x then return nil end
+	local p = {}
+	p[UnitOperationTypes.PARAM_X] = x
+	p[UnitOperationTypes.PARAM_Y] = y
+	if CanOrder(unit, UnitOperationTypes.MOVE_TO, p) then
+		return { name = name, op = UnitOperationTypes.MOVE_TO, params = p, x = x, y = y }
+	end
+	m_badPlots[x .. "," .. y] = true
+end
+
 -- Decide one order without giving it: { name, op, params }, or nil.
 local function PlanUnit(unit, tries)
 	local info = UnitInfo(unit)
-	local id = unit:GetID()
 	if tries < MAX_ORDERS_PER_UNIT - 1 then
 		if info.FoundCity then
 			if CanOrder(unit, UnitOperationTypes.FOUND_CITY) then
 				return { name = "found_city", op = UnitOperationTypes.FOUND_CITY }
 			end
 			local site = FindCitySite(unit)
-			if site then
-				local p = {}
-				p[UnitOperationTypes.PARAM_X] = site:GetX()
-				p[UnitOperationTypes.PARAM_Y] = site:GetY()
-				if CanOrder(unit, UnitOperationTypes.MOVE_TO, p) then
-					return { name = "move", op = UnitOperationTypes.MOVE_TO, params = p,
-						x = site:GetX(), y = site:GetY() }
-				end
-			end
+			local plan = site and PlanMove(unit, "move", site:GetX(), site:GetY())
+			if plan then return plan end
 		elseif (info.Combat or 0) > 0 then
-			local n = 0
-			for _, other in Players[Me()]:GetUnits():Members() do
-				if m_explorers[other:GetID()] and other:GetID() ~= id then n = n + 1 end
-			end
-			if n < EXPLORERS and tries == 0 and CanOrder(unit, UnitOperationTypes.AUTOMATE_EXPLORE) then
-				return { name = "explore", op = UnitOperationTypes.AUTOMATE_EXPLORE }
-			end
+			local plan = PlanMove(unit, "explore", FindExplorePlot(unit))
+			if plan then return plan end
 			if CanOrder(unit, UnitOperationTypes.FORTIFY) then
 				return { name = "fortify", op = UnitOperationTypes.FORTIFY }
 			end
@@ -296,10 +483,9 @@ local function PlanUnit(unit, tries)
 end
 
 local function GiveOrder(unit, plan)
-	local id = unit:GetID()
-	m_explorers[id] = (plan.name == "explore") or nil
-	if plan.name == "explore" or plan.name == "move" then
-		m_pendingMove = { id = id, x = unit:GetX(), y = unit:GetY() }
+	if plan.x then
+		m_pendingMove = { id = unit:GetID(), x = unit:GetX(), y = unit:GetY(), at = m_clock,
+			target = plan.x .. "," .. plan.y }
 	end
 	if plan.params then UnitManager.RequestOperation(unit, plan.op, plan.params)
 	else UnitManager.RequestOperation(unit, plan.op) end
@@ -307,11 +493,16 @@ end
 
 local function DoUnits(player)
 	if m_pendingMove then
-		local moved = player:GetUnits():FindID(m_pendingMove.id)
-		if moved and (moved:GetX() ~= m_pendingMove.x or moved:GetY() ~= m_pendingMove.y) then
+		local move = m_pendingMove
+		local moved = player:GetUnits():FindID(move.id)
+		if moved and moved:GetX() == move.x and moved:GetY() == move.y then
+			if m_clock - move.at < RETRY_SECONDS then return true end
+			m_badPlots[move.target] = true
+			Log("move_failed", { id = move.id, target = move.target })
+		elseif moved then
 			Confirm("move")
-			m_pendingMove = nil
 		end
+		m_pendingMove = nil
 	end
 	local unit = player:GetUnits():GetFirstReadyUnit()
 	if not unit then return false end
@@ -321,6 +512,7 @@ local function DoUnits(player)
 	m_unitOrders[id] = tries + 1
 	local plan = PlanUnit(unit, tries)
 	Log("unit", { id = id, type = UnitInfo(unit).UnitType, order = plan and plan.name or "none",
+		to = plan and plan.x and (plan.x .. "," .. plan.y) or "",
 		x = unit:GetX(), y = unit:GetY() })
 	if plan then GiveOrder(unit, plan) end
 	return true
@@ -342,7 +534,8 @@ local function DoEndTurn()
 	if block then
 		if block ~= m_lastBlock then Log("blocked", { by = block }) end
 		m_lastBlock = block
-		SetStatus("T" .. Turn() .. "  NEEDS YOU: " .. block)
+		if Waiting() then return end   -- an order is still being retried
+		SetStatus("T" .. Turn() .. "  직접 처리 필요: " .. block)
 		return
 	end
 	m_lastBlock = nil
@@ -362,14 +555,29 @@ local function Advice(player)
 	Try("advise_research", function()
 		if player:GetTechs():GetResearchingTech() == -1 then
 			local row = PlanResearch(player)
-			if row then add("Research", Name(row)) end
+			if row then add("연구", Name(row)) end
 		end
 	end)
 	Try("advise_civic", function()
 		if player:GetCulture():GetProgressingCivic() == -1 then
 			local row = PlanCivic(player)
-			if row then add("Civic", Name(row)) end
+			if row then add("제도", Name(row)) end
 		end
+	end)
+	Try("advise_government", function()
+		local row = PlanGovernment(player)
+		if row then add("정부", Name(row)) end
+	end)
+	Try("advise_policy", function()
+		for _, row in pairs(PlanPolicies(player) or {}) do add("정책", Name(row)) end
+	end)
+	Try("advise_pantheon", function()
+		local row = PlanPantheon(player)
+		if row then add("종교관", Name(row)) end
+	end)
+	Try("advise_governor", function()
+		local row = PlanGovernor(player)
+		if row then add("총독", Name(row)) end
 	end)
 	Try("advise_production", function()
 		for _, city in player:GetCities():Members() do
@@ -386,10 +594,10 @@ local function Advice(player)
 		if plan then
 			local where = ""
 			if plan.x then where = " -> (" .. plan.x .. ", " .. plan.y .. ")" end
-			add(Name(UnitInfo(unit)), plan.name .. where)
+			add(Name(UnitInfo(unit)), TEXT[plan.name] .. where)
 		end
 	end)
-	if #lines == 0 then lines[1] = "No open decision that I can advise on" end
+	if #lines == 0 then lines[1] = "지금 추천할 결정이 없습니다" end
 	return lines
 end
 
@@ -401,7 +609,7 @@ local function Advise()
 	local key = table.concat(lines, " | ")
 	if key == m_lastAdvice then return end
 	m_lastAdvice = key
-	Controls.StatusLabel:SetText(table.concat(lines, "[NEWLINE]"))
+	SetStatus(table.concat(lines, "[NEWLINE]"))
 	Confirm("advise")
 	Log("advice", { text = key })
 end
@@ -412,10 +620,14 @@ local function Tick()
 	if not player or not player:IsTurnActive() then return end
 	Confirm("tick")
 	if CountCities(player) > 0 then Confirm("found_city") end
-	SetStatus("T" .. Turn() .. "  playing")
+	SetStatus("T" .. Turn() .. "  진행 중")
 	-- One order per tick; each step is isolated so one API failure cannot stop the rest.
 	if Try("research", function() return DoResearch(player) end) then return end
 	if Try("civic", function() return DoCivic(player) end) then return end
+	if Try("government", function() return DoGovernment(player) end) then return end
+	if Try("policy", function() return DoPolicies(player) end) then return end
+	if Try("pantheon", function() return DoPantheon(player) end) then return end
+	if Try("governor", function() return DoGovernor(player) end) then return end
 	if Try("production", function() return DoProduction(player) end) then return end
 	if Try("units", function() return DoUnits(player) end) then return end
 	Try("end_turn", DoEndTurn)
@@ -446,8 +658,8 @@ local function OnTurnBegin()
 	if m_endTurnAt then Confirm("end_turn") end
 	m_endTurnAt, m_lastBlock = nil, nil
 	m_turnStart = m_clock
-	m_unitOrders, m_cityOrders = {}, {}
-	m_researchAsked, m_civicAsked = false, false
+	m_unitOrders, m_asked, m_badPlots = {}, {}, {}
+	m_pendingMove, m_problem = nil, nil
 	Try("state", LogState)
 end
 
@@ -466,7 +678,7 @@ local function SetMode(mode)
 	m_mode = mode
 	m_lastAdvice = nil
 	Try("ui_button", function() Controls.ToggleButton:SetText("BOT: " .. m_mode) end)
-	SetStatus(m_mode == OFF and "stopped" or "starting")
+	SetStatus(m_mode == OFF and "꺼짐" or "시작")
 	if wasOff and m_mode ~= OFF then
 		Try("start_info", LogStart)
 		Try("state", LogState)
@@ -479,7 +691,7 @@ local function Subscribe(name, handler)
 end
 
 local function Initialize()
-	Log("loaded", { version = 1 })
+	Log("loaded", { version = 2 })
 	ContextPtr:SetHide(false)
 	ContextPtr:SetUpdate(OnUpdate)
 	Controls.ToggleButton:RegisterCallback(Mouse.eLClick, function()
