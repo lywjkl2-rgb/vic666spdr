@@ -16,6 +16,9 @@ GameInfo = {
 		{ UnitType = "UNIT_WARRIOR", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 20, Cost = 40 },
 		{ UnitType = "UNIT_SCOUT", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 10, Cost = 30 },
 		{ UnitType = "UNIT_SPEARMAN", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 25, Cost = 65 } }, "UnitType"),
+	UnitOperations = rows({ { T = "UNITOPERATION_PILLAGE" }, { T = "UNITOPERATION_SKIP_TURN" } }, "T"),
+	Improvements = rows({ { T = "IMPROVEMENT_FARM", PlunderType = "PLUNDER_HEAL", PlunderAmount = 50 },
+		{ T = "IMPROVEMENT_MINE", PlunderType = "PLUNDER_SCIENCE", PlunderAmount = 25 } }, "T"),
 	Buildings = rows({ { BuildingType = "BUILDING_MONUMENT" } }, "BuildingType"),
 	Policies = rows({ { PolicyType = "POLICY_DISCIPLINE", GovernmentSlotType = "SLOT_MILITARY" },
 		{ PolicyType = "POLICY_GOD_KING", GovernmentSlotType = "SLOT_ECONOMIC" },
@@ -134,9 +137,18 @@ PlayerConfigurations = { [0] = { GetCivilizationTypeName = function() return "CI
 GameConfiguration = { GetGameSpeedType = function() return 1 end }
 Options = { GetAppOption = function() return 0 end }
 Game = { GetReligion = function() return { IsInSomePantheon = function() return false end } end, GetLocalPlayer = function() return 0 end, GetCurrentGameTurn = function() return W.turn end }
-Map = { GetPlot = function() return { GetOwner = function() return -1 end } end, GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlotByIndex = function(i)
-	return { GetX = function() return i % 20 end, GetY = function() return math.floor(i / 20) end, IsWater = function() return false end,
-		IsImpassable = function() return false end, GetOwner = function() return -1 end, IsFreshWater = function() return false end } end }
+WALLS, FARMS = {}, {}   -- "x,y" -> true / improvement index
+Map = { GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlotByIndex = function(i)
+	local x, y = i % 20, math.floor(i / 20)
+	local key = x .. "," .. y
+	return { GetX = function() return x end, GetY = function() return y end, IsWater = function() return false end,
+		GetIndex = function() return i end, GetMovementCost = function() return 1 end,
+		GetImprovementType = function() return FARMS[key] or -1 end, IsImprovementPillaged = function() return false end,
+		IsImpassable = function() return WALLS[key] or false end, GetOwner = function() return FARMS[key] and 1 or -1 end,
+		IsFreshWater = function() return false end } end }
+function Map.GetPlot(x, y) if x >= 0 and y >= 0 and x < 20 and y < 20 then return Map.GetPlotByIndex(y * 20 + x) end end
+local DIRS = { [0] = { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { -1, -1 } }
+function Map.GetAdjacentPlot(x, y, dir) return Map.GetPlot(x + DIRS[dir][1], y + DIRS[dir][2]) end
 UI = {
 	RequestPlayerOperation = function(_, op, p) REQUESTS[#REQUESTS + 1] = op
 		if op == "research" then W.tech = p[1] - 1001 elseif op == "war" then declare() elseif op == "assign" then if p[9] == 1 then W.idle, W.block = false, nil end elseif op == "governor" then if p[7] == 0 then W.titles = W.titles - 1 end elseif op == "pantheon" then W.pantheon = false else W.civic = p[2] - 1001 end end,
@@ -152,6 +164,11 @@ CityManager = { CanStartCommand = function(_, _, p) return W.canBuy or (W.poor a
 		AddUnit(3, p[1] == GameInfo.Units.UNIT_SETTLER.Hash and "UNIT_SETTLER" or "UNIT_WARRIOR", 6, 6) end, RequestOperation = function(c, _, p) REQUESTS[#REQUESTS + 1] = "build"
 	if W.buildDrops > 0 then W.buildDrops = W.buildDrops - 1 else c.prod = p[1] or p[2] end end }
 UnitManager = {
+	GetReachableMovement = function(u)
+		local out = {}
+		for dir = 0, 5 do local p = Map.GetAdjacentPlot(u.x, u.y, dir)
+			if p and not p.IsImpassable() then out[#out + 1] = p.GetIndex() end end
+		return out end,
 	CanStartCommand = function(u) return u.promo, { { 77 } } end,
 	RequestCommand = function(u, op, p) REQUESTS[#REQUESTS + 1] = op; u.promo = false; u.got = p[1] end,
 	CanStartOperation = function(u, op)
@@ -167,7 +184,10 @@ UnitManager = {
 			u.moves, u.ready, u.damage = 0, false, u.damage + 20
 			W.cityHP = W.cityHP - 30
 			if W.cityHP <= 0 then ENEMY_CITIES[1] = nil; Fire("TeamVictory", 0, 2) end
-		elseif op == "move" then if not W.stuck then u.x, u.y = p.x, p.y; u.ready = u.id == 3 end
+		elseif op == "move" then if not W.stuck then u.x, u.y = p.x, p.y; u.ready = u.id == 3; u.moves = u.moves - 1 end
+		elseif op == GameInfo.UnitOperations.UNITOPERATION_PILLAGE.Hash then
+			REQUESTS[#REQUESTS] = "pillage"
+			FARMS[u.x .. "," .. u.y] = nil; u.damage = math.max(0, u.damage - 50); u.moves, u.ready = 0, false
 		else u.ready = false end end,
 }
 NotificationManager = { GetFirstEndTurnBlocking = function() return W.block or (W.frozen and 11) or 0 end }

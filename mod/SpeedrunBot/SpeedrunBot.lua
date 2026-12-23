@@ -10,13 +10,23 @@ local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
 local RUSH_CITIES = 1
 local RUSH_UNTIL_TURN = 60         -- no win by then: expand to LATE_CITIES as well
 local LATE_CITIES = 3
-local ASSAULT_UNITS = 5            -- healthy units at the rally point before we attack together
-local REGROUP_BELOW = 2            -- healthy units left at the front: fall back and gather again
+local ASSAULT_UNITS = 6            -- healthy units at the rally point before we attack together
+local WAVE_UNITS = 3               -- reinforcements leave the rally point in groups of this size
+local REGROUP_BELOW = 3            -- healthy units left at the front: fall back and gather again
 local RALLY_DISTANCE = 4           -- rally point's distance from the enemy capital
 local RALLY_RADIUS = 2             -- units wait this close to the rally point
 local MIN_FIGHTER = 20             -- weaker units (scouts, slingers) scout instead of fighting
 local MAX_ARMY = 12
 local HURT = 60                    -- damage (of 100) at which a unit rests instead of advancing
+-- What each option is worth to a unit, in points of damage.
+local WEIGHT = {
+	dealt = 1, taken = 1,          -- per point in the game's combat preview
+	kill = 100,
+	city = 150,                    -- hitting the city during an assault: taking it wins the game
+	heal = 1.5,                    -- per point healed by pillaging
+	loot = 25,                     -- pillaging for gold, science, culture or faith
+}
+local ATTACK_SECONDS = 4           -- attacks are animated, their result shows up late
 local RETRY_SECONDS = 1.5          -- wait this long for an order to take effect
 local MAX_ATTEMPTS = 4             -- then ask the player
 local POPUP_SECONDS = 1.0          -- how long AUTO leaves a popup up
@@ -25,7 +35,9 @@ local MIN_CITY_DISTANCE = 4
 local SETTLE_SEARCH_RADIUS = 7
 
 local TECH_PRIORITY = { "TECH_MINING", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING" }
-local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_MILITARY_TRADITION" }
+-- Straight to Political Philosophy: Oligarchy gives melee and anti-cavalry units +4 strength.
+local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_FOREIGN_TRADE", "CIVIC_STATE_WORKFORCE",
+	"CIVIC_EARLY_EMPIRE", "CIVIC_POLITICAL_PHILOSOPHY", "CIVIC_MILITARY_TRADITION" }
 local POLICY_PRIORITY = { "POLICY_URBAN_PLANNING", "POLICY_AGOGE", "POLICY_CONSCRIPTION", "POLICY_DISCIPLINE" }
 local GOVERNMENT_PRIORITY = { "GOVERNMENT_OLIGARCHY", "GOVERNMENT_CLASSICAL_REPUBLIC", "GOVERNMENT_AUTOCRACY" }
 local GOVERNOR_PRIORITY = { "GOVERNOR_THE_RESOURCE_MANAGER", "GOVERNOR_THE_EDUCATOR", "GOVERNOR_THE_DEFENDER" }
@@ -39,7 +51,7 @@ local PLAYER_SCREENS = { "DiplomacyActionView", "DiplomacyDealView", "Government
 local TEXT = {
 	tick = "모드", advise = "추천", found_city = "도시 건설", research = "연구", civic = "제도",
 	production = "생산", policy = "정책", move = "이동", end_turn = "턴 종료",
-	war = "전쟁", attack = "공격", advance = "전진", muster = "집결", retreat = "후퇴",
+	war = "전쟁", attack = "공격", advance = "전진", muster = "집결", retreat = "후퇴", pillage = "약탈", forage = "약탈하러 이동",
 	explore = "탐험", fortify = "방어 태세", skip = "턴 넘기기",
 }
 
@@ -55,7 +67,9 @@ local m_turnStart = 0
 local m_endTurnAt = nil
 local m_unitOrders = {}            -- unitID -> orders given this turn
 local m_asked = {}                 -- decision key -> { n = attempts, at = time, what = item } this turn
-local m_claims = {}                -- unitID -> plot it is heading for, kept between turns
+local m_fields = {}                -- walking distances to a plot, computed once per turn
+local m_committed = {}             -- unitID -> sent to the front
+local m_failedAttacks = {}         -- "unitID>plot" the game refused this turn
 local m_moved = {}                 -- unitID -> already moved this turn
 local m_rally = nil                -- { x, y, tx, ty }: where the army gathers for that target
 local m_assault = false            -- true: everybody advances; false: gather at the rally point
@@ -641,11 +655,16 @@ local function FindTarget()
 	return best
 end
 
+local function IsForeign(plot)
+	local owner = plot:GetOwner()
+	return owner ~= -1 and owner ~= Me()
+end
+
 -- One fixed meeting place outside their borders, on our side of the enemy capital.
 local function FindRally(player, target)
 	local r = m_rally
 	if r and r.tx == target.x and r.ty == target.y
-		and Map.GetPlot(r.x, r.y):GetOwner() ~= target.player then return r end
+		and not IsForeign(Map.GetPlot(r.x, r.y)) then return r end
 	local home
 	for _, city in player:GetCities():Members() do home = home or city end
 	for _, unit in player:GetUnits():Members() do home = home or unit end
@@ -656,7 +675,7 @@ local function FindRally(player, target)
 		local x, y = plot:GetX(), plot:GetY()
 		local d = Map.GetPlotDistance(target.x, target.y, x, y)
 		if d >= RALLY_DISTANCE and d <= RALLY_DISTANCE + 2 and vis:IsRevealed(x, y)
-			and not plot:IsWater() and not plot:IsImpassable() and plot:GetOwner() ~= target.player then
+			and not plot:IsWater() and not plot:IsImpassable() and not IsForeign(plot) then
 			local score = Map.GetPlotDistance(home:GetX(), home:GetY(), x, y) + 2 * d
 			if not best or score < bestScore then best, bestScore = plot, score end
 		end
@@ -671,25 +690,37 @@ local function Distance(unit, spot)
 	return Map.GetPlotDistance(unit:GetX(), unit:GetY(), spot.x, spot.y)
 end
 
--- Decide for the whole army whether it gathers or attacks.
+-- Decide for the whole army whether it gathers or attacks, and who goes to the front.
 local function UpdatePhase(player)
 	local target = FindTarget()
 	local rally = target and FindRally(player, target)
 	if not rally then m_assault = false return end
-	local gathered, front = 0, 0
+	local waiting, front, committed = {}, 0, {}
 	for _, unit in player:GetUnits():Members() do
+		local id = unit:GetID()
 		if IsArmy(unit) and unit:GetDamage() < HURT then
-			if Distance(unit, rally) <= RALLY_RADIUS + 1 then gathered = gathered + 1 end
-			if Distance(unit, rally) <= RALLY_RADIUS + 1 or Distance(unit, target) <= RALLY_DISTANCE then
-				front = front + 1
+			if m_committed[id] then
+				front, committed[id] = front + 1, true
+			elseif Distance(unit, rally) <= RALLY_RADIUS + 1 then
+				waiting[#waiting + 1] = id
 			end
 		end
 	end
+	m_committed = committed            -- drops the dead and the wounded
 	local assault = m_assault
-	if assault then assault = front >= REGROUP_BELOW else assault = gathered >= ASSAULT_UNITS end
+	if assault then
+		assault = front >= REGROUP_BELOW or #waiting >= ASSAULT_UNITS
+	else
+		assault = #waiting >= ASSAULT_UNITS
+	end
+	if assault and #waiting >= (m_assault and WAVE_UNITS or ASSAULT_UNITS) then
+		for _, id in ipairs(waiting) do m_committed[id] = true end
+		Log("wave", { units = #waiting, front = front })
+	end
+	if not assault then m_committed = {} end
 	if assault ~= m_assault then
 		m_assault = assault
-		Log("phase", { assault = assault, gathered = gathered, front = front })
+		Log("phase", { assault = assault, gathered = #waiting, front = front })
 	end
 end
 
@@ -730,7 +761,8 @@ end
 -- The game's own combat preview: damage we take and deal, and whether each side dies.
 local function Preview(unit, x, y, ranged)
 	local r = CombatManager.SimulateAttackInto(unit:GetComponentID(), ranged and CombatTypes.RANGED or nil, x, y)
-	local a, d = r[CombatResultParameters.ATTACKER], r[CombatResultParameters.DEFENDER]
+	local a, d = r and r[CombatResultParameters.ATTACKER], r and r[CombatResultParameters.DEFENDER]
+	if not a or not d or not a[CombatResultParameters.DAMAGE_TO] or not d[CombatResultParameters.DAMAGE_TO] then return nil end
 	return {
 		taken = a[CombatResultParameters.DAMAGE_TO], dealt = d[CombatResultParameters.DAMAGE_TO],
 		-- Real damage varies around the preview, so leave a margin.
@@ -764,11 +796,12 @@ local function PlanAttack(unit)
 	local best, bestScore
 	for _, t in ipairs(TargetsInReach(unit, ranged and info.Range or 1)) do
 		-- The city itself is only worth hitting when everybody is there.
-		local see = (m_assault or not t.city)
+		local see = (m_assault or not t.city) and not m_failedAttacks[unit:GetID() .. ">" .. t.x .. "," .. t.y]
 			and Try("combat_preview", function() return Preview(unit, t.x, t.y, ranged) end)
 		-- Never throw a unit away, except for the blow that takes the city.
 		if see and (see.kills or not hurt) and (not see.dies or (t.city and see.kills)) then
-			local score = see.dealt - see.taken + (see.kills and 100 or 0) + (t.city and 60 or 0)
+			local score = WEIGHT.dealt * see.dealt - WEIGHT.taken * see.taken
+				+ (see.kills and WEIGHT.kill or 0) + (t.city and WEIGHT.city or 0)
 			if score > 0 and (not best or score > bestScore) then best, bestScore, t.see = t, score, see end
 		end
 	end
@@ -781,59 +814,173 @@ local function PlanAttack(unit)
 			+ UnitOperationMoveModifiers.MOVE_IGNORE_UNEXPLORED_DESTINATION
 	end
 	return { name = "attack", op = ranged and UnitOperationTypes.RANGE_ATTACK or UnitOperationTypes.MOVE_TO,
-		params = p, x = best.x, y = best.y, see = best.see, city = best.city }
+		params = p, x = best.x, y = best.y, see = best.see, city = best.city, score = bestScore }
 end
 
--- Nearest free land plot whose distance to the target lies between near and far.
-local function FindPlotAround(unit, target, near, far, avoidOwner)
-	local taken = {}
-	for _, other in Players[Me()]:GetUnits():Members() do
-		if other:GetID() ~= unit:GetID() then taken[other:GetX() .. "," .. other:GetY()] = true end
+------------------------------------------------------------------ pillaging
+local function Operation(name)
+	local row = GameInfo.UnitOperations[name]
+	return row and row.Hash
+end
+
+-- What an unspoiled enemy improvement gives to the unit pillaging it: healing, other loot; or nil.
+local function LootAt(plot, unit)
+	local owner = plot:GetOwner()
+	if owner == -1 or owner == Me() or not AtWarWith(owner) then return nil end
+	local row = GameInfo.Improvements[plot:GetImprovementType()]
+	if not row or plot:IsImprovementPillaged() or not row.PlunderType or row.PlunderType == "NO_PLUNDER" then return nil end
+	if row.PlunderType == "PLUNDER_HEAL" then return math.min(row.PlunderAmount or 50, unit:GetDamage()), 0 end
+	return 0, 1
+end
+
+local function PlanPillage(unit)
+	local heal, loot = LootAt(Map.GetPlot(unit:GetX(), unit:GetY()), unit)
+	local op = heal and Operation("UNITOPERATION_PILLAGE")
+	local score = heal and WEIGHT.heal * heal + WEIGHT.loot * loot or 0
+	-- Healing a scratch is not worth the turn or the farm.
+	if op and score >= WEIGHT.loot and CanOrder(unit, op) then
+		return { name = "pillage", op = op, score = score }
 	end
-	for id, at in pairs(m_claims) do
-		if id ~= unit:GetID() and Players[Me()]:GetUnits():FindID(id) then taken[at] = true end
-	end
+end
+
+-- The best thing this unit can do from where it stands.
+local function PlanAction(unit)
+	local attack = PlanAttack(unit)
+	local pillage = Try("plan_pillage", function() return PlanPillage(unit) end)
+	if pillage and (not attack or pillage.score > attack.score) then return pillage end
+	return attack
+end
+
+------------------------------------------------------------------ army movement
+-- Plots nobody may end a move on: our units and every foreign unit we can see.
+local function OccupiedPlots()
+	local mine, foreign = {}, {}
 	local vis = PlayersVisibility[Me()]
 	for _, p in ipairs(PlayerManager.GetAlive()) do
-		if p:GetID() ~= Me() then
-			for _, u in p:GetUnits():Members() do
-				if vis:IsVisible(u:GetX(), u:GetY()) then taken[u:GetX() .. "," .. u:GetY()] = true end
+		for _, u in p:GetUnits():Members() do
+			local x, y = u:GetX(), u:GetY()
+			if p:GetID() == Me() then mine[x .. "," .. y] = true
+			elseif vis:IsVisible(x, y) then foreign[x .. "," .. y] = true end
+		end
+	end
+	return mine, foreign
+end
+
+-- Walking distance from every land plot to (x, y). Our own units on the road are ignored on
+-- purpose: the game's
+-- pathfinder walks around them, which sent units back and forth between two routes every turn.
+local function Field(x, y)
+	local key = x .. "," .. y
+	if m_fields[key] then return m_fields[key] end
+	local vis = PlayersVisibility[Me()]
+	local mine, foreign = OccupiedPlots()
+	local function cost(plot)
+		local px, py = plot:GetX(), plot:GetY()
+		if not vis:IsRevealed(px, py) then return 3 end
+		if plot:IsWater() or plot:IsImpassable() then return nil end
+		local c = math.max(1, plot:GetMovementCost() or 1)
+		if IsForeign(plot) and not AtWarWith(plot:GetOwner()) then c = c + 20 end   -- closed borders
+		local at = px .. "," .. py
+		-- Only those who have already arrived count as obstacles, so the next ones spread out around them.
+		if foreign[at] or (mine[at] and Map.GetPlotDistance(x, y, px, py) <= RALLY_RADIUS) then c = c + 3 end
+		return math.floor(c)
+	end
+	local start = Map.GetPlot(x, y)
+	local dist, buckets, last, d = { [start:GetIndex()] = 0 }, { [0] = { start } }, 0, 0
+	while d <= last do
+		for _, plot in ipairs(buckets[d] or {}) do
+			local step = dist[plot:GetIndex()] == d and (d == 0 and 1 or cost(plot))
+			if step then
+				for dir = 0, 5 do
+					local n = Map.GetAdjacentPlot(plot:GetX(), plot:GetY(), dir)
+					local total = d + step
+					if n and total < (dist[n:GetIndex()] or 1e9) and cost(n) then
+						dist[n:GetIndex()] = total
+						buckets[total] = buckets[total] or {}
+						table.insert(buckets[total], n)
+						last = math.max(last, total)
+					end
+				end
 			end
 		end
+		d = d + 1
 	end
-	local best, bestScore
-	for i = 0, Map.GetPlotCount() - 1 do
-		local plot = Map.GetPlotByIndex(i)
-		local x, y = plot:GetX(), plot:GetY()
-		local d = Map.GetPlotDistance(target.x, target.y, x, y)
-		local key = x .. "," .. y
-		if d >= near and d <= far and vis:IsRevealed(x, y) and not taken[key] and not m_badPlots[key]
-			and not plot:IsWater() and not plot:IsImpassable() and plot:GetOwner() ~= avoidOwner then
-			local score = Map.GetPlotDistance(unit:GetX(), unit:GetY(), x, y) + 2 * d
-			if m_claims[unit:GetID()] == key then score = score - 3 end   -- do not change its mind every turn
-			if not best or score < bestScore then best, bestScore = plot, score end
+	m_fields[key] = dist
+	return dist
+end
+
+-- Free plots this unit can reach this turn.
+local function ReachablePlots(unit)
+	local mine, foreign = OccupiedPlots()
+	local out = {}
+	for _, id in pairs(UnitManager.GetReachableMovement(unit) or {}) do
+		local plot = Map.GetPlotByIndex(id)
+		local key = plot and plot:GetX() .. "," .. plot:GetY()
+		if plot and not mine[key] and not foreign[key] and not m_badPlots[key] and not plot:IsWater() then
+			out[#out + 1] = plot
 		end
 	end
-	if best then return best:GetX(), best:GetY() end
+	return out
+end
+
+-- One turn's walk towards (x, y). Only ever gets closer; waits if everything closer is taken.
+local function PlanStep(unit, name, x, y)
+	local field = Field(x, y)
+	local best, bestDistance = nil, field[Map.GetPlot(unit:GetX(), unit:GetY()):GetIndex()] or 1e9
+	for _, plot in ipairs(ReachablePlots(unit)) do
+		local d = field[plot:GetIndex()]
+		if d and (d > 0 or name ~= "advance") and d < bestDistance then best, bestDistance = plot, d end
+	end
+	if best then return PlanMove(unit, name, best:GetX(), best:GetY()) end
+end
+
+-- A wounded unit prefers an enemy farm it can reach over a long walk home.
+local function PlanForage(unit)
+	local best, bestHeal
+	for _, plot in ipairs(ReachablePlots(unit)) do
+		local heal = LootAt(plot, unit) or 0
+		if heal > (bestHeal or 0) then best, bestHeal = plot, heal end
+	end
+	if best then return PlanMove(unit, "forage", best:GetX(), best:GetY()) end
+end
+
+local function Destination(unit)
+	local target = FindTarget()
+	local rally = target and FindRally(Players[Me()], target)
+	if not rally then return nil end
+	if m_assault and m_committed[unit:GetID()] and AtWarWith(target.player) then return target, "advance" end
+	return rally, unit:GetDamage() >= HURT and "retreat" or "muster"
 end
 
 local function PlanCampaign(unit)
-	local target = FindTarget()
-	local rally = target and FindRally(Players[Me()], target)
-	if not rally or m_moved[unit:GetID()] then return nil end
-	local d, r = Distance(unit, target), Distance(unit, rally)
-	local hurt = unit:GetDamage() >= HURT
-	if m_assault and AtWarWith(target.player) and not hurt
-		and (d <= RALLY_DISTANCE or r <= RALLY_RADIUS + 1) then
-		if d <= 1 then return nil end
-		local x, y = FindPlotAround(unit, target, 1, 2)
-		if x and Map.GetPlotDistance(target.x, target.y, x, y) < d then return PlanMove(unit, "advance", x, y) end
-		return nil
+	if m_moved[unit:GetID()] then return nil end
+	local spot, name = Destination(unit)
+	if not spot then return nil end
+	if name == "retreat" then
+		local heal = LootAt(Map.GetPlot(unit:GetX(), unit:GetY()), unit)
+		if heal and heal > 0 then return nil end   -- on a farm already: pillage it next turn
+		local forage = Try("plan_forage", function() return PlanForage(unit) end)
+		if forage then return forage end
 	end
-	-- Reinforcements and the wounded also meet at the rally point; nobody goes in alone.
-	if r <= RALLY_RADIUS then return nil end
-	local x, y = FindPlotAround(unit, rally, 0, RALLY_RADIUS, not AtWarWith(target.player) and target.player or nil)
-	return PlanMove(unit, hurt and "retreat" or "muster", x, y)
+	-- At the rally point everybody closes up to the middle, or the first ones would block the last.
+	return PlanStep(unit, name, spot.x, spot.y)
+end
+
+-- Units in front move first, so the ones behind find the road free.
+local function MarchOrder(player)
+	local list = {}
+	for _, unit in player:GetUnits():Members() do
+		if IsArmy(unit) then
+			local spot = Destination(unit)
+			local at = Map.GetPlot(unit:GetX(), unit:GetY()):GetIndex()
+			list[#list + 1] = { unit = unit, d = spot and Field(spot.x, spot.y)[at] or 1e9 }
+		end
+	end
+	table.sort(list, function(a, b)
+		if a.d ~= b.d then return a.d < b.d end
+		return a.unit:GetID() < b.unit:GetID()
+	end)
+	return list
 end
 
 local function DoPromotions(player)
@@ -871,7 +1018,7 @@ local function PlanUnit(unit, tries)
 			local plan = site and PlanMove(unit, "move", site:GetX(), site:GetY())
 			if plan then return plan end
 		elseif (info.Combat or 0) > 0 then
-			local plan = IsArmy(unit) and (PlanAttack(unit) or PlanCampaign(unit)) or nil
+			local plan = IsArmy(unit) and (PlanAction(unit) or PlanCampaign(unit)) or nil
 			if not plan and not (IsArmy(unit) and FindTarget()) then plan = PlanMove(unit, "explore", FindExplorePlot(unit)) end
 			if plan then return plan end
 			if CanOrder(unit, UnitOperationTypes.FORTIFY) then
@@ -879,10 +1026,11 @@ local function PlanUnit(unit, tries)
 			end
 		end
 	end
-	if CanOrder(unit, UnitOperationTypes.SKIP_TURN) then
-		return { name = "skip", op = UnitOperationTypes.SKIP_TURN }
+	if tries >= MAX_ORDERS_PER_UNIT - 1 and CanOrder(unit, UnitOperationTypes.FORTIFY) then
+		return { name = "fortify", op = UnitOperationTypes.FORTIFY }
 	end
-	return nil
+	local skip = Operation("UNITOPERATION_SKIP_TURN") or UnitOperationTypes.SKIP_TURN
+	return skip and { name = "skip", op = skip } or nil
 end
 
 local function GiveOrder(unit, plan)
@@ -890,9 +1038,6 @@ local function GiveOrder(unit, plan)
 		m_pendingMove = { id = unit:GetID(), x = unit:GetX(), y = unit:GetY(), at = m_clock,
 			target = plan.x .. "," .. plan.y,
 			attack = plan.name == "attack", moves = unit:GetMovesRemaining() }
-		if not m_pendingMove.attack then
-			m_claims[unit:GetID()] = m_pendingMove.target
-		end
 	end
 	if plan.params then UnitManager.RequestOperation(unit, plan.op, plan.params)
 	else UnitManager.RequestOperation(unit, plan.op) end
@@ -906,7 +1051,8 @@ local function DoUnits(player)
 			-- An attack leaves the unit in place but uses up movement (or loses the unit).
 			local struck = not moved or moved:GetMovesRemaining() ~= move.moves
 				or moved:GetX() ~= move.x or moved:GetY() ~= move.y
-			if not struck and m_clock - move.at < RETRY_SECONDS then return true end
+			if not struck and m_clock - move.at < ATTACK_SECONDS then return true end
+			if not struck then m_failedAttacks[move.id .. ">" .. move.target] = true end
 			if struck then Confirm("attack") else Log("attack_failed", { id = move.id, target = move.target }) end
 		elseif moved and moved:GetX() == move.x and moved:GetY() == move.y then
 			if m_clock - move.at < RETRY_SECONDS then return true end
@@ -921,9 +1067,11 @@ local function DoUnits(player)
 	-- Fortified and travelling units are not "ready" to the game, but still belong to the army:
 	-- first everything worth hitting, then everybody who should be elsewhere.
 	local unit, plan
-	for _, decide in ipairs({ PlanAttack, PlanCampaign }) do
-		for _, u in player:GetUnits():Members() do
-			if not plan and IsArmy(u) and u:GetMovesRemaining() > 0
+	local army = MarchOrder(player)
+	for _, decide in ipairs({ PlanAction, PlanCampaign }) do
+		for _, entry in ipairs(army) do
+			local u = entry.unit
+			if not plan and u:GetMovesRemaining() > 0
 				and (m_unitOrders[u:GetID()] or 0) < MAX_ORDERS_PER_UNIT - 1 then
 				plan = decide(u)
 				if plan then unit = u end
@@ -939,7 +1087,7 @@ local function DoUnits(player)
 	plan = plan or PlanUnit(unit, tries)
 	Log("unit", { id = id, type = UnitInfo(unit).UnitType, order = plan and plan.name or "none",
 		to = plan and plan.x and (plan.x .. "," .. plan.y) or "",
-		x = unit:GetX(), y = unit:GetY(), hp = 100 - unit:GetDamage(), city = plan and plan.city,
+		x = unit:GetX(), y = unit:GetY(), hp = 100 - unit:GetDamage(), city = plan and plan.city, score = plan and plan.score,
 		target_damage = plan and plan.see and plan.see.hurt, target_health = plan and plan.see and plan.see.health })
 	if plan then GiveOrder(unit, plan) end
 	return true
@@ -1139,6 +1287,7 @@ local function OnTurnBegin()
 	m_endTurnAt, m_lastBlock = nil, nil
 	m_turnStart = m_clock
 	m_unitOrders, m_asked, m_badPlots, m_moved = {}, {}, {}, {}
+	m_fields, m_failedAttacks = {}, {}
 	m_pendingMove, m_problem, m_forced = nil, nil, nil
 	Try("state", LogState)
 end
@@ -1176,7 +1325,7 @@ local function Subscribe(name, handler)
 end
 
 local function Initialize()
-	Log("loaded", { version = 7 })
+	Log("loaded", { version = 8 })
 	ContextPtr:SetHide(false)
 	ContextPtr:SetUpdate(OnUpdate)
 	Controls.ToggleButton:RegisterCallback(Mouse.eLClick, function()

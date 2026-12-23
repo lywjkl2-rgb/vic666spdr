@@ -202,7 +202,7 @@ def test_log_keeps_korean_text(civ):
     assert "도시 건설" in next(e for e in events(civ) if e["ev"] == "advice")["text"]
 
 
-def army(civ, n=5):
+def army(civ, n=6):
     civ.execute("UNITS[2].x, UNITS[2].y = 3, 3; AddEnemy(10, 15)")
     for i in range(n - 1):
         civ.execute(f'AddUnit({10 + i}, "UNIT_WARRIOR", {i}, 2)')
@@ -221,11 +221,7 @@ def test_rush_musters_declares_war_and_wins(civ, form):
     s = report.summarise(events(civ))
     assert {"war", "attack"} <= set(s["capabilities"])
     assert s["victory"][0]["won"] and s["errors"] == []
-    by_unit = {}
-    for e in orders(civ, "muster"):
-        by_unit.setdefault(e["id"], set()).add(e["to"])
-    assert len(by_unit) >= 4 and all(len(v) == 1 for v in by_unit.values())  # nobody wavers
-    assert len(set.union(*by_unit.values())) == len(by_unit)  # nor shares a plot
+    assert not any(e["ev"] == "move_failed" for e in events(civ))
 
 
 def test_nobody_attacks_alone_during_war(civ):
@@ -236,15 +232,59 @@ def test_nobody_attacks_alone_during_war(civ):
     assert orders(civ, "muster") and orders(civ, "advance") == orders(civ, "attack") == []
 
 
+def place(civ, *spots):
+    for i, (x, y) in enumerate(spots, 1):
+        civ.execute(f"UNITS[{i + 1}].x, UNITS[{i + 1}].y = {x}, {y}")
+
+
+AT_RALLY = [(6, 11), (7, 11), (6, 12), (7, 10), (6, 10), (5, 11)]
+
+
 def test_fortified_units_join_and_wounded_retreat(civ):
-    army(civ)
-    civ.execute("W.war = true; for _, u in ipairs(UNITS) do u.ready = false; u.x, u.y = 6, 11 end")
-    civ.execute("UNITS[3].damage = 70; UNITS[3].x, UNITS[3].y = 9, 14; AddUnit(20, 'UNIT_WARRIOR', 6, 11)")
+    army(civ, 7)
+    place(civ, *AT_RALLY, (9, 14))
+    civ.execute("W.war = true; for _, u in ipairs(UNITS) do u.ready = false end; UNITS[8].damage = 70")
     clicks(civ, 2)
-    civ.eval("Run")(2)
-    assert civ.eval("W.turn") == 1 and orders(civ, "advance")
+    civ.eval("Run")(5)
+    assert {e["id"] for e in orders(civ, "advance") if e["turn"] == 1} >= {2, 10, 11}
+    assert [e["id"] for e in orders(civ, "retreat")][:1] == [15]
+
+
+def test_queue_through_a_pass_never_walks_back(civ):
+    # A wall with one gap: with units in the gap, the others wait instead of turning around.
+    army(civ)
+    civ.execute("for x = 0, 19 do if x ~= 6 then WALLS[x .. ',6'] = true end end")
+    clicks(civ, 2)
+    civ.eval("Run")(30)
+    ys = {}
+    for e in orders(civ, "muster"):
+        ys.setdefault(e["id"], []).append(int(e["to"].split(",")[1]))
+    assert len(ys) == 6 and not any(e["ev"] == "move_failed" for e in events(civ))
+    assert all(max(y) > 6 for y in ys.values())
+    assert civ.eval("W.war")
+
+
+def test_wounded_unit_goes_to_a_farm_and_pillages_it(civ):
+    army(civ, 1)
+    place(civ, (9, 13))
+    civ.execute("W.war = true; UNITS[2].damage = 70; FARMS['8,13'] = 0")
+    clicks(civ, 2)
+    civ.eval("Run")(6)
+    assert [e["to"] for e in orders(civ, "forage")] == ["8,13"]
+    assert orders(civ, "pillage")[0]["score"] == 75
+    assert "pillage" in requests(civ)
+
+
+def test_healthy_unit_loots_mine_but_leaves_farm(civ):
+    army(civ, 1)
+    place(civ, (6, 11))
+    civ.execute("W.war = true; FARMS['6,11'] = 0")
+    clicks(civ, 2)
     civ.eval("Run")(3)
-    assert [e["id"] for e in orders(civ, "retreat")][:1] == [10]
+    assert orders(civ, "pillage") == []
+    civ.execute("UNITS[1].x = UNITS[1].x; for _, u in ipairs(UNITS) do FARMS[u.x .. ',' .. u.y] = 1 end")
+    civ.eval("Run")(3)
+    assert orders(civ, "pillage")
 
 
 def test_saves_gold_instead_of_buying_scouts(civ):
@@ -255,7 +295,7 @@ def test_saves_gold_instead_of_buying_scouts(civ):
 
 
 def test_no_war_with_too_few_units(civ):
-    army(civ, 4)
+    army(civ, 5)
     clicks(civ, 2)
     civ.eval("Run")(20)
     assert not civ.eval("W.war") and orders(civ, "attack") == []
@@ -263,7 +303,7 @@ def test_no_war_with_too_few_units(civ):
 
 def test_advice_never_declares_war(civ):
     army(civ)
-    civ.execute("for _, u in ipairs(UNITS) do u.x, u.y = 8 + u.id % 3, 12 end")
+    place(civ, *AT_RALLY)
     clicks(civ, 1)
     civ.eval("Run")(5)
     assert "전쟁 선포: NETHERLANDS" in civ.eval("LABEL.StatusLabel")
@@ -274,7 +314,7 @@ def test_does_not_make_suicidal_attacks(civ):
     army(civ)
     civ.execute("W.war = true; W.lossy = true")
     clicks(civ, 2)
-    civ.eval("Run")(10)
+    civ.eval("Run")(40)
     assert orders(civ, "attack") == [] and orders(civ, "advance")
 
 
@@ -283,7 +323,8 @@ def test_ignored_attack_does_not_hang(civ):
     civ.execute("W.war = true")
     clicks(civ, 2)
     civ.eval("Run")(1)
-    civ.execute("for _, u in ipairs(UNITS) do u.x, u.y = 9, 14 end; W.stuck = true")
+    place(civ, *[(9, 14)] * 6)
+    civ.execute("W.stuck = true; for i = 20, 25 do AddUnit(i, 'UNIT_WARRIOR', 6, 11) end")
     turn = civ.eval("W.turn")
     civ.eval("Run")(120)
     assert civ.eval("W.turn") > turn and any(e["ev"] == "attack_failed" for e in events(civ))
@@ -318,6 +359,12 @@ def test_asks_player_when_forcing_fails(civ):
     civ.eval("Run")(40)
     assert requests(civ).count("end") == 4
     assert "유닛에 명령을" in civ.eval("LABEL.StatusLabel")
+
+
+def test_goes_straight_for_oligarchy():
+    lua = (MOD / "SpeedrunBot.lua").read_text()
+    civics = lua.split("local CIVIC_PRIORITY = {")[1].split("}")[0]
+    assert civics.index("POLITICAL_PHILOSOPHY") < civics.index("MILITARY_TRADITION")
 
 
 def test_places_idle_governor(civ):
