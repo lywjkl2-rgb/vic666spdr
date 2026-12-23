@@ -2,7 +2,7 @@
 -- It checks the bot's logic, NOT that the real game behaves the same way.
 LOG, REQUESTS, LABEL = {}, {}, {}
 W = { turn = 1, active = true, tech = -1, civic = -1, techs = {}, block = nil, breakResearch = false,
-	slots = {}, gov = 0, govOpen = false, pantheon = false, titles = 0, cost = 35, changed = false, idle = false, buildDrops = 0, stuck = false }
+	slots = {}, gov = 0, govOpen = false, pantheon = false, titles = 0, cost = 35, changed = false, policyForm = 1, policyCalls = 0, canBuy = false, idle = false, buildDrops = 0, stuck = false }
 print = function(s) LOG[#LOG + 1] = s end
 local function rows(list, key)
 	local t = {}
@@ -21,6 +21,7 @@ GameInfo = {
 	GovernmentSlots = { [0] = { GovernmentSlotType = "SLOT_MILITARY" }, [1] = { GovernmentSlotType = "SLOT_ECONOMIC" } },
 	Governments = rows({ { GovernmentType = "GOVERNMENT_CHIEFDOM" }, { GovernmentType = "GOVERNMENT_OLIGARCHY" } }, "GovernmentType"),
 	Governors = rows({ { GovernorType = "GOVERNOR_THE_RESOURCE_MANAGER" } }, "GovernorType"),
+	Yields = { YIELD_GOLD = { Index = 2 } },
 	Beliefs = rows({ { BeliefType = "BELIEF_GOD_OF_THE_FORGE", BeliefClassType = "BELIEF_CLASS_PANTHEON" } }, "BeliefType"),
 	Difficulties = { [7] = { DifficultyType = "DIFFICULTY_DEITY" } },
 	GameSpeeds = { [1] = { GameSpeedType = "GAMESPEED_ONLINE" } },
@@ -28,6 +29,9 @@ GameInfo = {
 Locale = { Lookup = function(s) return s end }
 PlayerOperations = { PARAM_TECH_TYPE = 1, PARAM_CIVIC_TYPE = 2, PARAM_INSERT_MODE = 3, VALUE_EXCLUSIVE = 4, PARAM_BELIEF_TYPE = 6, PARAM_GOVERNOR_TYPE = 7, APPOINT_GOVERNOR = "governor", ASSIGN_GOVERNOR = "assign", PARAM_PLAYER_ONE = 8, PARAM_CITY_DEST = 9, FOUND_PANTHEON = "pantheon", RESEARCH = "research", PROGRESS_CIVIC = "civic" }
 CityOperationTypes = { PARAM_UNIT_TYPE = 1, PARAM_BUILDING_TYPE = 2, PARAM_INSERT_MODE = 3, PARAM_MILITARY_FORMATION_TYPE = 5, VALUE_EXCLUSIVE = 4, BUILD = "build" }
+CityCommandTypes = { PARAM_UNIT_TYPE = 1, PARAM_MILITARY_FORMATION_TYPE = 2, PARAM_YIELD_TYPE = 3, PURCHASE = "buy" }
+POPUPS_CLOSED = 0
+LuaEvents = { SpeedrunBot_ClosePopups = function() POPUPS_CLOSED = POPUPS_CLOSED + 1 end }
 MilitaryFormationTypes = { STANDARD_MILITARY_FORMATION = 0 }
 UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", FOUND_CITY = "found", MOVE_TO = "move", FORTIFY = "fortify", SKIP_TURN = "skip" }
 EndTurnBlockingTypes = { NO_ENDTURN_BLOCKING = 0, ENDTURN_BLOCKING_PANTHEON = 9, ENDTURN_BLOCKING_GOVERNOR_IDLE = 10 }
@@ -78,7 +82,9 @@ function P:GetCulture() return { GetProgressingCivic = function() return W.civic
 	GetSlotType = function(_, i) return i end, IsPolicyUnlocked = function() return true end, IsPolicyObsolete = function() return false end,
 	GetCostToUnlockPolicies = function() return W.cost end, PolicyChangeMade = function() return W.changed end,
 	RequestPolicyChanges = function(_, clear, add) REQUESTS[#REQUESTS + 1] = "policy"
-		for slot, hash in pairs(add) do W.slots[slot] = hash - 1001 end end,
+		W.policyCalls = W.policyCalls + 1
+		if W.policyCalls < W.policyForm then return end
+		for slot, id in pairs(add) do W.slots[slot] = id > 1000 and id - 1001 or id end end,
 	GetCurrentGovernment = function() return W.gov end, IsGovernmentUnlocked = function() return W.govOpen end,
 	RequestChangeGovernment = function(_, hash) REQUESTS[#REQUESTS + 1] = "government"; W.gov = hash - 1001 end } end
 function P:GetGovernors() return { CanAppoint = function() return W.titles > 0 end, HasGovernor = function() return W.idle end,
@@ -104,7 +110,8 @@ UI = {
 		for _, u in ipairs(UNITS) do u.ready = true end
 		Fire("LocalPlayerTurnBegin") end,
 }
-CityManager = { RequestOperation = function(c, _, p) REQUESTS[#REQUESTS + 1] = "build"
+CityManager = { CanStartCommand = function() return W.canBuy end,
+	RequestCommand = function() REQUESTS[#REQUESTS + 1] = "buy"; W.canBuy = false; AddUnit(3, "UNIT_SETTLER", 6, 6) end, RequestOperation = function(c, _, p) REQUESTS[#REQUESTS + 1] = "build"
 	if W.buildDrops > 0 then W.buildDrops = W.buildDrops - 1 else c.prod = p[1] or p[2] end end }
 UnitManager = {
 	CanStartOperation = function(u, op)

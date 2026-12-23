@@ -144,6 +144,63 @@ def test_swaps_policy_only_when_free(civ, cost, expected):
     assert requests(civ).count("policy") == (1 if cost == 0 else 0)
 
 
+@pytest.mark.parametrize("form", [1, 2, 3, 4])
+def test_tries_other_policy_request_forms(civ, form):
+    civ.execute(f"W.slots = {{[0] = -1, [1] = -1}}; W.block = 9; W.policyForm = {form}")
+    clicks(civ, 2)
+    civ.eval("Run")(15)
+    assert (civ.eval("W.slots[0]"), civ.eval("W.slots[1]")) == (0, 2)
+    assert next(e for e in events(civ) if e["ev"] == "policy_ok")["try"] == form
+
+
+def test_policy_set_by_player_is_not_marked_ok(civ):
+    civ.execute("W.slots = {[0] = -1, [1] = -1}; W.block = 9; W.policyForm = 99")
+    clicks(civ, 2)
+    civ.eval("Run")(15)
+    assert "정책 명령이 적용되지 않음" in civ.eval("LABEL.StatusLabel")
+    civ.execute("W.slots = {[0] = 0, [1] = 1}")
+    civ.eval("Run")(3)
+    assert "policy" not in report.summarise(events(civ))["capabilities"]
+
+
+def test_buys_settler_and_uses_it(civ):
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    civ.execute("W.canBuy = true")
+    civ.eval("Run")(8)
+    assert requests(civ).count("buy") == 1 and civ.eval("#CITIES") == 2
+
+
+def test_closes_popups_only_in_auto_even_between_turns(civ):
+    clicks(civ, 1)
+    civ.eval("Run")(5)
+    assert civ.eval("POPUPS_CLOSED") == 0
+    clicks(civ, 1)
+    civ.execute("W.active = false")
+    civ.eval("Run")(5)
+    assert civ.eval("POPUPS_CLOSED") >= 4
+
+
+@pytest.mark.parametrize("name", ["NaturalWonderPopup", "BoostUnlockedPopup", "TechCivicCompletedPopup"])
+def test_popup_hook_closes_only_when_visible(name):
+    lua = LuaRuntime()
+    lua.execute("""
+        closed, hidden, hook = 0, true, nil
+        print = function() end
+        include = function(f) included = f; OnClose = function() closed = closed + 1 end end
+        ContextPtr = { IsHidden = function() return hidden end }
+        LuaEvents = { SpeedrunBot_ClosePopups = { Add = function(f) hook = f end } }""")
+    lua.execute((MOD / f"SRBot_{name}.lua").read_text())
+    lua.execute("hook(); hidden = false; hook()")
+    assert lua.eval("included") == name and lua.eval("closed") == 1
+
+
+def test_log_keeps_korean_text(civ):
+    clicks(civ, 1)
+    civ.eval("Run")(3)
+    assert "도시 건설" in next(e for e in events(civ) if e["ev"] == "advice")["text"]
+
+
 def test_places_idle_governor(civ):
     civ.execute("W.idle = true; W.block = 10")
     clicks(civ, 2)

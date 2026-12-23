@@ -9,6 +9,7 @@ local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
 local TARGET_CITIES = 3
 local RETRY_SECONDS = 1.5          -- wait this long for an order to take effect
 local MAX_ATTEMPTS = 4             -- then ask the player
+local POPUP_SECONDS = 1.0          -- how long AUTO leaves a popup up
 local EXPLORE_RADII = { 4, 10 }    -- look nearby first, then further away
 local MIN_CITY_DISTANCE = 4
 local SETTLE_SEARCH_RADIUS = 7
@@ -38,6 +39,7 @@ local m_mode = OFF
 local m_lastAdvice = nil
 local m_clock = 0                  -- seconds since load, summed from frame times
 local m_sinceTick = 0
+local m_sincePopup = 0
 local m_turnStart = 0
 local m_endTurnAt = nil
 local m_unitOrders = {}            -- unitID -> orders given this turn
@@ -56,7 +58,7 @@ local function Encode(v)
 	local t = type(v)
 	if t == "number" then return string.format("%.10g", v) end
 	if t == "boolean" then return tostring(v) end
-	local s = tostring(v):gsub('[%c"\\]', " ")
+	local s = tostring(v):gsub('[%z\1-\31"\\]', " ")   -- not %c: it eats bytes of Korean text
 	return '"' .. s .. '"'
 end
 
@@ -236,21 +238,53 @@ local function PlanPolicies(player)
 	return any and picks or nil
 end
 
+-- The request format is not documented, so each attempt uses a different one.
+local function PolicyRequest(culture, picks, attempt)
+	local clear, add = {}, {}
+	for slot, row in pairs(picks) do
+		clear[#clear + 1] = slot
+		add[slot] = attempt <= 2 and row.Hash or row.Index
+	end
+	if attempt == 2 then   -- rewrite every slot, keeping the current cards
+		clear = {}
+		for i = 0, culture:GetNumPolicySlots() - 1 do
+			clear[#clear + 1] = i
+			local current = culture:GetSlotPolicy(i)
+			if not add[i] and current ~= -1 then add[i] = GameInfo.Policies[current].Hash end
+		end
+	elseif attempt == 4 then
+		clear = {}
+	end
+	return clear, add
+end
+
 local function DoPolicies(player)
+	local culture = player:GetCulture()
+	local last = m_asked.policy
+	if last and last.want and not last.done then
+		local ok = true
+		for slot, row in pairs(last.want) do ok = ok and culture:GetSlotPolicy(slot) == row.Index end
+		if ok then
+			Confirm("policy")
+			Log("policy_ok", { try = last.n })
+			last.done = true
+		end
+	end
 	local picks = PlanPolicies(player)
 	if not picks then
-		if m_asked.policy then Confirm("policy"); m_asked.policy.done = true end
+		if last then last.done = true end
 		return false
 	end
 	local may, ask = MayAsk("policy")
 	if not may then return false end
-	local clear, add, names = {}, {}, {}
-	for slot, row in pairs(picks) do
-		if player:GetCulture():GetSlotPolicy(slot) ~= -1 then clear[#clear + 1] = slot end
-		add[slot] = row.Hash
+	ask.want, ask.done = picks, nil
+	local clear, add = PolicyRequest(culture, picks, ask.n)
+	local names = {}
+	for _, row in pairs(picks) do
 		names[#names + 1] = row.PolicyType
 	end
-	player:GetCulture():RequestPolicyChanges(clear, add)
+	if ask.n == MAX_ATTEMPTS then m_problem = "정책 명령이 적용되지 않음" end
+	culture:RequestPolicyChanges(clear, add)
 	Log("policy", { items = table.concat(names, " "), try = ask.n })
 	return true
 end
@@ -354,16 +388,45 @@ local function PlaceGovernor(player)
 end
 
 ------------------------------------------------------------------ production
+local function WantsSettler(player)
+	local n = CountCities(player)
+	for _, unit in player:GetUnits():Members() do
+		local info = UnitInfo(unit)
+		if info and info.FoundCity then n = n + 1 end
+	end
+	return n < TARGET_CITIES
+end
+
+-- Gold goes to settlers while we still want cities: { city, row, params }, or nil.
+local function PlanPurchase(player)
+	if not WantsSettler(player) then return nil end
+	local row = GameInfo.Units["UNIT_SETTLER"]
+	for _, city in player:GetCities():Members() do
+		local p = {}
+		p[CityCommandTypes.PARAM_UNIT_TYPE] = row.Hash
+		p[CityCommandTypes.PARAM_MILITARY_FORMATION_TYPE] = MilitaryFormationTypes.STANDARD_MILITARY_FORMATION
+		p[CityCommandTypes.PARAM_YIELD_TYPE] = GameInfo.Yields["YIELD_GOLD"].Index
+		if CityManager.CanStartCommand(city, CityCommandTypes.PURCHASE, p) then
+			return { city = city, row = row, params = p }
+		end
+	end
+end
+
+local function DoPurchase(player)
+	if m_asked.purchase then return false end   -- once per turn
+	local plan = PlanPurchase(player)
+	if not plan then return false end
+	m_asked.purchase = { n = 1, at = m_clock, done = true }
+	Log("purchase", { item = plan.row.UnitType, gold = player:GetTreasury():GetGoldBalance() })
+	CityManager.RequestCommand(plan.city, CityCommandTypes.PURCHASE, plan.params)
+	return true
+end
+
 local function PlanProduction(player, queue)
 	local function can(row) return row and queue:CanProduce(row.Hash, false, true) end
 
-	local settlers = 0
-	for _, unit in player:GetUnits():Members() do
-		local info = UnitInfo(unit)
-		if info and info.FoundCity then settlers = settlers + 1 end
-	end
 	local settler = GameInfo.Units["UNIT_SETTLER"]
-	if CountCities(player) + settlers < TARGET_CITIES and can(settler) then return settler, "unit" end
+	if WantsSettler(player) and can(settler) then return settler, "unit" end
 
 	-- Strongest land unit available; picks up unique units of any civ by itself.
 	local best
@@ -627,6 +690,10 @@ local function Advice(player)
 		local row = PlanGovernor(player)
 		if row then add("총독", Name(row)) end
 	end)
+	Try("advise_purchase", function()
+		local plan = PlanPurchase(player)
+		if plan then add("금으로 구매", Name(plan.row)) end
+	end)
 	Try("advise_production", function()
 		for _, city in player:GetCities():Members() do
 			local queue = city:GetBuildQueue()
@@ -690,6 +757,7 @@ local function Tick()
 	if Try("policy", function() return DoPolicies(player) end) then return end
 	if Try("pantheon", function() return DoPantheon(player) end) then return end
 	if Try("governor", function() return DoGovernor(player) end) then return end
+	if Try("purchase", function() return DoPurchase(player) end) then return end
 	if Try("production", function() return DoProduction(player) end) then return end
 	if Try("units", function() return DoUnits(player) end) then return end
 	Try("end_turn", DoEndTurn)
@@ -698,6 +766,12 @@ end
 local function OnUpdate(dt)
 	m_clock = m_clock + dt
 	if m_mode == OFF then return end
+	-- Outside the turn check: some popups hold up the turn change itself.
+	m_sincePopup = m_sincePopup + dt
+	if m_mode == AUTO and m_sincePopup >= POPUP_SECONDS then
+		m_sincePopup = 0
+		Try("popups", function() LuaEvents.SpeedrunBot_ClosePopups() end)
+	end
 	m_sinceTick = m_sinceTick + dt
 	if m_sinceTick < (m_mode == AUTO and TICK_SECONDS or ADVISE_SECONDS) then return end
 	m_sinceTick = 0
@@ -753,7 +827,7 @@ local function Subscribe(name, handler)
 end
 
 local function Initialize()
-	Log("loaded", { version = 3 })
+	Log("loaded", { version = 4 })
 	ContextPtr:SetHide(false)
 	ContextPtr:SetUpdate(OnUpdate)
 	Controls.ToggleButton:RegisterCallback(Mouse.eLClick, function()

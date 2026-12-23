@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<Mod id="7b1d9c52-3f0e-4c57-9a86-52d0f1c6e2a4" version="3">
+<Mod id="7b1d9c52-3f0e-4c57-9a86-52d0f1c6e2a4" version="4">
   <Properties>
     <Name>Speedrun Bot</Name>
     <Description>Recommends your next moves on screen. Left-click the BOT button to switch between ADVISE and AUTO, right-click to turn it off.</Description>
@@ -15,9 +15,30 @@
       </Properties>
       <File>SpeedrunBot.xml</File>
     </AddUserInterfaces>
+    <ReplaceUIScript id="SRBot_NaturalWonderPopup">
+      <Properties>
+        <LuaContext>NaturalWonderPopup</LuaContext>
+        <LuaReplace>SRBot_NaturalWonderPopup.lua</LuaReplace>
+      </Properties>
+    </ReplaceUIScript>
+    <ReplaceUIScript id="SRBot_BoostUnlockedPopup">
+      <Properties>
+        <LuaContext>BoostUnlockedPopup</LuaContext>
+        <LuaReplace>SRBot_BoostUnlockedPopup.lua</LuaReplace>
+      </Properties>
+    </ReplaceUIScript>
+    <ReplaceUIScript id="SRBot_TechCivicCompletedPopup">
+      <Properties>
+        <LuaContext>TechCivicCompletedPopup</LuaContext>
+        <LuaReplace>SRBot_TechCivicCompletedPopup.lua</LuaReplace>
+      </Properties>
+    </ReplaceUIScript>
   </InGameActions>
   <Files>
     <File>SpeedrunBot.xml</File>
     <File>SpeedrunBot.lua</File>
+    <File>SRBot_NaturalWonderPopup.lua</File>
+    <File>SRBot_BoostUnlockedPopup.lua</File>
+    <File>SRBot_TechCivicCompletedPopup.lua</File>
   </Files>
 </Mod>
