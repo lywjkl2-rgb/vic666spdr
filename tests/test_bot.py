@@ -529,6 +529,59 @@ def test_keeps_attacking_when_more_defenders_show_up(civ):
     assert [e["at"] for e in events(civ) if e["ev"] == "target"] == ["10,15"] and not civ.eval("W.war2")
 
 
+def at_the_gates(civ, *enemies):
+    # Amsterdam: warriors next to the city, their army around it.
+    army(civ, 8)
+    place(civ, *AT_RALLY, (5, 10), (5, 12))
+    civ.execute("W.war, W.field, W.cityHP = true, true, 1000")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    for i, spot in enumerate([(9, 14), (9, 15), (10, 14), (8, 13), (8, 14)]):
+        civ.execute(f"UNITS[{i + 2}].x, UNITS[{i + 2}].y = {spot[0]}, {spot[1]}")
+    for x, y, damage in enemies:
+        civ.execute(f"AddEnemyUnit({x}, {y}, 'UNIT_WARRIOR', {damage})")
+    n = len(events(civ))
+    civ.eval("Run")(4)
+    return [e for e in events(civ)[n:] if e["ev"] == "unit"]
+
+
+def test_their_army_comes_before_the_city(civ):
+    # Greece v15: hit Amsterdam while five units around it cut our warriors down.
+    done = at_the_gates(civ, (11, 14, 0), (9, 13, 0), (8, 15, 0), (11, 15, 0))
+    hits = [e for e in done if e["order"] == "attack"]
+    assert hits and not any(e["city"] for e in hits)
+    assert any(e["clearing"] for e in events(civ) if e["ev"] == "field")
+
+
+def test_one_straggler_does_not_save_the_city(civ):
+    done = at_the_gates(civ, (12, 17, 0))
+    assert any(e["city"] for e in done if e["order"] == "attack")
+
+
+def test_finishes_the_damaged_enemy_first(civ):
+    done = at_the_gates(civ, (8, 15, 0), (9, 13, 50), (11, 14, 0), (11, 15, 0))
+    # The one at (9, 14) stands next to both (8, 15) and (9, 13).
+    assert [e["to"] for e in done if e["order"] == "attack" and (e["x"], e["y"]) == (9, 14)] == ["9,13"]
+
+
+def test_goes_for_enemies_out_of_reach_instead_of_the_city(civ):
+    done = at_the_gates(civ, (12, 12, 0), (12, 13, 0), (13, 13, 0))
+    assert any(e["order"] == "hunt" for e in done)
+    assert not any(e["order"] == "advance" for e in done)
+
+
+def test_army_that_will_not_fight_does_not_stall_the_attack(civ):
+    at_the_gates(civ, (13, 17, 0), (13, 16, 0), (13, 15, 0))
+    civ.eval("Run")(60)
+    assert any(e["city"] for e in orders(civ, "attack"))
+
+
+def test_falls_back_when_outnumbered_in_the_field(civ):
+    at_the_gates(civ, *[(12, y, 0) for y in range(10, 19)], *[(13, y, 0) for y in range(10, 19)])
+    assert any(e["ev"] == "phase" and not e["assault"] for e in events(civ))
+    assert report.summarise(events(civ))["errors"] == []
+
+
 def test_weak_unit_does_not_attack(civ):
     army(civ, 6)
     place(civ, *AT_RALLY)

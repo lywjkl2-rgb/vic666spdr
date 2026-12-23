@@ -4,7 +4,7 @@
 -- It only reads what the player can see.
 -- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
 
-local VERSION = 15
+local VERSION = 16
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -29,6 +29,7 @@ local MAX_ARMY = 12
 local HURT = 50                    -- damage (of 100) at which a unit rests instead of advancing
 -- What each option is worth to a unit, in points of damage.
 local WEIGHT = {
+	focus = 0.5,                   -- per point of damage an enemy unit already has: finish one before starting on the next
 	dealt = 1, taken = 1,          -- per point in the game's combat preview
 	kill = 100,
 	city = 150,                    -- hitting the city during an assault: taking it wins the game
@@ -64,6 +65,11 @@ local STAGE_TURNS = 2              -- or until nobody new has arrived for this l
 local REFIT = 40                   -- damage above which a unit heals at the rally point before the next attack
 local RAM_NEAR = 6                 -- a ram further from the city than this does not count
 local KEEP_HP = 30                 -- no attack that leaves a unit with less: the enemy finishes it off on their turn
+local FIELD_RADIUS = 5             -- enemy units this close to the city are dealt with before the city
+local FIELD_ODDS = 3               -- unless we have this many healthy units for each of theirs
+local HUNT_PARTY = 3               -- close in on an enemy unit together, not one by one
+local OUTNUMBERED = 1.3            -- fall back to gather when their strength in the field is this many times ours
+local STALEMATE_TURNS = 5          -- without any fighting: go for the city after all
 local FINISH = 0.7                 -- unless the city is this close to falling
 local MIN_RANGED = 25              -- ranged strength from which a unit counts as part of the army (archers)
 local RANGED_SHARE = 0.34          -- of the army: they hit from behind, where there is more room, and take no damage back
@@ -97,7 +103,7 @@ local PLAYER_SCREENS = { "DiplomacyActionView", "DiplomacyDealView", "Government
 local TEXT = {
 	tick = "모드", advise = "추천", found_city = "도시 건설", research = "연구", civic = "제도",
 	production = "생산", policy = "정책", move = "이동", end_turn = "턴 종료",
-	war = "전쟁", attack = "공격", advance = "전진", muster = "집결", retreat = "후퇴", pillage = "약탈", forage = "약탈하러 이동",
+	war = "전쟁", attack = "공격", hunt = "적 유닛 정리", advance = "전진", muster = "집결", retreat = "후퇴", pillage = "약탈", forage = "약탈하러 이동",
 	explore = "탐험", make_room = "자리 비우기", improve = "시설 건설", build_move = "건설하러 이동", capture = "민간 유닛 포획", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
 }
 
@@ -138,6 +144,9 @@ local m_rider = nil                -- does this civ have a cavalry unit of its o
 local m_noBuild = {}               -- "x,y" -> turn until which builders leave it alone
 local m_exploring = {}             -- unitID -> { x, y } it is exploring towards
 local m_refused = {}               -- city-states the game would not let us declare war on
+local m_clearing, m_focus, m_lastFight = false, nil, 0   -- enemy units first; the one to go for; turn of the last combat
+local m_stalemate = 0              -- until this turn the city comes first: their army would not fight
+local m_defendersTurn = {}         -- "x,y" of a city -> turn m_defenders was last lowered
 local m_outlook = nil              -- what taking the enemy capital needs, for the screen
 local m_warAsked = nil             -- player we declared war on
 local m_badPlots = {}              -- plots a unit failed to move to this turn
@@ -709,6 +718,11 @@ function CityOutlook(target)
 			if (GameInfo.Units[unit:GetUnitType()].Combat or 0) > 0 and PlayersVisibility[Me()]:IsVisible(x, y)
 				and Map.GetPlotDistance(target.x, target.y, x, y) <= RALLY_DISTANCE then around = around + 1 end
 		end
+		-- At war with the city in sight, those killed drop out again, one per turn.
+		if AtWarWith(target.player) and PlayersVisibility[Me()]:IsVisible(target.x, target.y) and m_defendersTurn[key] ~= Turn() then
+			m_defendersTurn[key] = Turn()
+			m_defenders[key] = (m_defenders[key] or 0) - 1
+		end
 		m_defenders[key] = math.max(m_defenders[key] or 0, around)
 		needed = math.max(ASSAULT_UNITS, needed) + math.max(0, m_defenders[key] - DEFENDERS_FREE)
 		return { defence = defence, walls = walls, district = district, defenders = m_defenders[key],
@@ -844,7 +858,8 @@ function PlanPurchase(player)
 	local ram = WantsRam(player) and GameInfo.Units["UNIT_BATTERING_RAM"]
 	local archer = WantsRanged(player)
 	local full = CountArmy(player) >= math.max(MAX_ARMY, outlook and outlook.needed + WAVE_UNITS or 0)
-	local builder = not settle and not ram and (Turn() >= BUILDER_TURN or CountArmy(player) >= (outlook and outlook.needed or MAX_ARMY))
+	local builder = not settle and not ram and not m_clearing
+		and (Turn() >= BUILDER_TURN or CountArmy(player) >= (outlook and outlook.needed + WAVE_UNITS or MAX_ARMY))
 		and WantsBuilder(player) and GameInfo.Units["UNIT_BUILDER"]
 	if not settle and not ram and not archer and not builder and full then return nil end
 	for _, city in player:GetCities():Members() do
@@ -900,7 +915,7 @@ function PlanProduction(player, queue)
 	local idle = CountArmy(player) >= (target and math.max(MAX_ARMY, (outlook and outlook.needed or 0) + 2 * WAVE_UNITS) or EXPLORERS)
 	if best and (idle or Turn() >= RUSH_UNTIL_TURN) and can(monument) then return monument, "building" end
 	local builder = GameInfo.Units["UNIT_BUILDER"]
-	if (idle or Turn() >= BUILDER_TURN) and WantsBuilder(player) and can(builder) then return builder, "unit" end
+	if (idle or Turn() >= BUILDER_TURN) and not m_clearing and WantsBuilder(player) and can(builder) then return builder, "unit" end
 	if idle and target and WantsSettler(player, MAX_CITIES) and can(settler) then return settler, "unit" end
 	local archer = WantsRanged(player) and BestRanged(can)
 	if archer then return archer, "unit" end
@@ -1080,6 +1095,76 @@ end
 -- Where to wait for the others: next to the ring around the city, but out of reach of its walls' shots.
 function StageDistance(outlook) return outlook and outlook.walls > 0 and 3 or 2 end
 
+-- Enemy soldiers in the open near the city or near our attackers (scouts do not count).
+function FieldEnemies(target, front)
+	local out = {}
+	for _, p in ipairs(PlayerManager.GetAlive()) do
+		if p:GetID() ~= Me() and AtWarWith(p:GetID()) then
+			local inside = {}
+			for _, city in p:GetCities():Members() do inside[city:GetX() .. "," .. city:GetY()] = true end
+			for _, u in p:GetUnits():Members() do
+				local x, y, info = u:GetX(), u:GetY(), UnitInfo(u)
+				if ((info.Combat or 0) >= MIN_FIGHTER or (info.RangedCombat or 0) > 0) and not inside[x .. "," .. y]
+					and PlayersVisibility[Me()]:IsVisible(x, y) then
+					local near = p:GetID() == target.player and Map.GetPlotDistance(x, y, target.x, target.y) <= FIELD_RADIUS
+					local away = 0
+					for _, unit in ipairs(front) do
+						local d = Distance(unit, { x = x, y = y })
+						away = away + d
+						if d <= THREAT_DISTANCE then near = true end
+					end
+					if near then
+						local health = 100 - u:GetDamage()
+						out[#out + 1] = { x = x, y = y, health = health, id = u:GetID(),
+							strength = math.max(info.Combat or 0, info.RangedCombat or 0) * health / 100,
+							cost = away / math.max(#front, 1) + health / 25 }
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- Fight their army first? Sets m_clearing and m_focus; true if we had better fall back.
+function UpdateField(target, outlook, front)
+	local was = m_clearing
+	m_clearing, m_focus = false, nil
+	if not m_assault or #front == 0 or not AtWarWith(target.player) then return false end
+	local enemies = FieldEnemies(target, front)
+	local ours, theirs = 0, 0
+	for _, unit in ipairs(front) do
+		local info = UnitInfo(unit)
+		ours = ours + math.max(info.Combat or 0, info.RangedCombat or 0) * (100 - unit:GetDamage()) / 100
+	end
+	for _, e in ipairs(enemies) do
+		theirs = theirs + e.strength
+		if not m_focus or e.cost < m_focus.cost or (e.cost == m_focus.cost and e.id < m_focus.id) then m_focus = e end
+	end
+	local falling = false
+	if outlook then
+		local health = outlook.district:GetMaxDamage(DefenseTypes.DISTRICT_GARRISON)
+		falling = outlook.walls <= 0 and outlook.district:GetDamage(DefenseTypes.DISTRICT_GARRISON) >= FINISH * health
+	end
+	if Turn() - m_lastFight >= STALEMATE_TURNS then m_lastFight, m_stalemate = Turn(), Turn() + STALEMATE_TURNS end
+	m_clearing = #enemies > 0 and #front < FIELD_ODDS * #enemies and not falling and Turn() >= m_stalemate
+	if m_clearing ~= was then
+		Log("field", { clearing = m_clearing, enemies = #enemies, front = #front, ours = ours, theirs = theirs })
+	end
+	return m_clearing and theirs > OUTNUMBERED * ours
+end
+
+-- Their unit to go for: together, and not beyond it.
+function PlanHunt(unit)
+	local party = 0
+	for _, u in Players[Me()]:GetUnits():Members() do
+		if m_committed[u:GetID()] and Distance(u, m_focus) <= THREAT_DISTANCE then party = party + 1 end
+	end
+	local keep = IsRanged(unit) and UnitInfo(unit).Range or party >= HUNT_PARTY and 1 or 2
+	if Distance(unit, m_focus) <= keep then return nil end
+	return PlanStep(unit, "hunt", m_focus.x, m_focus.y, m_focus, keep)
+end
+
 function UpdatePhase(player)
 	Try("seen", LogSeen)
 	local target = FindTarget()
@@ -1090,7 +1175,7 @@ function UpdatePhase(player)
 		m_target, m_assault, m_committed = key, false, {}
 		Log("target", { at = key or "", minor = target and target.minor, distance = target and target.distance })
 	end
-	if not rally then m_assault = false return end
+	if not rally then m_assault, m_clearing = false, false return end
 	local outlook = CityOutlook(target)
 	local needed = outlook and outlook.needed or (target.city and ASSAULT_UNITS or LONG_SIEGE)
 	local rams = 0
@@ -1099,13 +1184,14 @@ function UpdatePhase(player)
 	end
 	-- Walls shrug off melee units unless a ram is there.
 	local possible = not outlook or outlook.walls <= 0 or rams > 0
-	local waiting, front, committed = {}, 0, {}
+	local waiting, front, committed, soldiers = {}, 0, {}, {}
 	local stage, staged = StageDistance(outlook), 0
 	for _, unit in player:GetUnits():Members() do
 		local id = unit:GetID()
 		if IsArmy(unit) and unit:GetDamage() < HURT and not Explores(unit) then
 			if m_committed[id] then
 				front, committed[id] = front + 1, true
+				soldiers[#soldiers + 1] = unit
 				-- One step further back counts too: the plots in front may all be taken.
 				if Distance(unit, target) <= stage + 1 then staged = staged + 1 end
 			elseif unit:GetDamage() < REFIT and Distance(unit, rally) <= RALLY_RADIUS + 1 then
@@ -1115,21 +1201,22 @@ function UpdatePhase(player)
 	end
 	m_committed = committed            -- drops the dead and the wounded
 	local assault = m_assault
+	local outnumbered = Try("field", function() return UpdateField(target, outlook, soldiers) end)
 	if assault then
-		assault = possible and (front >= REGROUP_BELOW or #waiting >= needed)
+		assault = possible and (front >= REGROUP_BELOW and not outnumbered or #waiting >= needed)
 	else
 		assault = possible and #waiting >= needed
 	end
 	if outlook then
 		m_outlook = (target.minor and "도시국가" or target.capital and "수도" or "상대 도시") .. " 방어력 " .. math.floor(outlook.defence + 0.5) .. (outlook.walls > 0 and " + 성벽" or "")
-			.. " · 집결 " .. (#waiting + front) .. "/" .. needed .. (possible and "" or " · 공성추 필요")
+			.. " · 집결 " .. (#waiting + front) .. "/" .. needed .. (possible and "" or " · 공성추 필요") .. (m_clearing and " · 적 유닛부터 정리" or "")
 	end
 	if assault and #waiting >= (m_assault and WAVE_UNITS or needed) and front < needed + WAVE_UNITS then
 		for _, id in ipairs(waiting) do m_committed[id] = true end
 		Log("wave", { units = #waiting, front = front })
 	end
-	if not assault then m_committed = {} end
-	if not assault or staged == 0 then
+	if not assault then m_committed, m_clearing = {}, false end
+	if not assault or staged == 0 or m_clearing then
 		m_storm, m_stagedAt, m_staged = false, nil, 0
 	elseif not m_storm then
 		if staged > m_staged then m_stagedAt, m_staged = Turn(), staged end
@@ -1139,7 +1226,7 @@ function UpdatePhase(player)
 		end
 	end
 	if assault ~= m_assault then
-		m_assault = assault
+		m_assault, m_lastFight = assault, Turn()
 		Log("phase", { assault = assault, gathered = #waiting, front = front, needed = needed, defenders = outlook and outlook.defenders,
 			defence = outlook and outlook.defence, walls = outlook and outlook.walls })
 	end
@@ -1234,12 +1321,16 @@ function PlanAttack(unit)
 		if see and t.city and see.dealt < MIN_CITY_DAMAGE and not see.kills then see = nil end
 		if see and see.taken > 0 and see.left < KEEP_HP and not see.kills
 			and not (t.city and see.hurt >= FINISH * see.health) then see = nil end
+		-- Units in the open first, or they cut down whoever stands at the city.
+		if see and t.city and m_clearing and not see.kills and see.hurt < FINISH * see.health then see = nil end
 		if see and ranged and not CanOrder(unit, UnitOperationTypes.RANGE_ATTACK,
 			{ [UnitOperationTypes.PARAM_X] = t.x, [UnitOperationTypes.PARAM_Y] = t.y }) then see = nil end   -- no line of sight
 		if see and (see.kills or not hurt) and (not see.dies or (t.city and see.kills)) then
 			local score = WEIGHT.dealt * see.dealt - WEIGHT.taken * see.taken
 				+ (see.kills and WEIGHT.kill or 0) + (capital and WEIGHT.city or 0)
-			if score > 0 and (not best or score > bestScore) then best, bestScore, t.see = t, score, see end
+			local worth = score > 0
+			if not t.city then score = score + WEIGHT.focus * math.max(0, see.hurt - see.dealt) end
+			if worth and (not best or score > bestScore) then best, bestScore, t.see = t, score, see end
 		end
 	end
 	if not best then return nil end
@@ -1631,6 +1722,7 @@ function PlanCampaign(unit)
 	end
 	if name == "defend" then return PlanStep(unit, name, spot.x, spot.y, spot) end
 	if name == "advance" then
+		if m_clearing and m_focus then return PlanHunt(unit) end
 		if Distance(unit, spot) <= (IsRanged(unit) and UnitInfo(unit).Range or 1) then return nil end
 		if IsRanged(unit) then return PlanStep(unit, name, spot.x, spot.y, spot, UnitInfo(unit).Range) end
 		if not m_storm then
@@ -2273,6 +2365,7 @@ function Initialize()
 		local from, to = a[CombatResultParameters.ID], d[CombatResultParameters.ID]
 		if from.player == Me() then m_attacked[from.id] = true end
 		if from.player == Me() or to.player == Me() then
+			m_lastFight = Turn()
 			Log("combat", { attacker = from.player, unit = from.id, defender = to.player, mode = m_mode,
 				taken = a[CombatResultParameters.DAMAGE_TO], dealt = d[CombatResultParameters.DAMAGE_TO] })
 		end

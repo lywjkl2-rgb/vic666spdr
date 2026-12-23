@@ -135,8 +135,8 @@ Players = { [0] = P }
 ALIVE = { P }
 PlayerManager = { GetAlive = function() return ALIVE end }
 ENEMY_CITIES, ENEMY_UNITS = {}, {}
-function AddEnemyUnit(x, y, kind)
-	ENEMY_UNITS[#ENEMY_UNITS + 1] = { GetX = function() return x end, GetY = function() return y end,
+function AddEnemyUnit(x, y, kind, damage)
+	ENEMY_UNITS[#ENEMY_UNITS + 1] = { GetDamage = function() return damage or 0 end, GetX = function() return x end, GetY = function() return y end,
 		GetUnitType = function() return kind or "UNIT_WARRIOR" end, GetID = function() return 900 end }
 end
 function AddEnemy(x, y)
@@ -179,7 +179,12 @@ local function declare()
 	if W.warCalls >= W.warForm then W.war = true end
 end
 DiplomacyManager = { RequestSession = function() REQUESTS[#REQUESTS + 1] = "session"; declare() end }
-CombatManager = { SimulateAttackInto = function(u)
+CombatManager = { SimulateAttackInto = function(u, _, x, y)
+	for _, e in ipairs(ENEMY_UNITS) do
+		if W.field and e:GetX() == x and e:GetY() == y then
+			return { { [3] = 20, [4] = u.damage + 20, [5] = 100 }, { [3] = 30, [4] = e:GetDamage() + 30, [5] = 100 } }
+		end
+	end
 	return { { [3] = 20, [4] = W.lossy and 100 or u.damage + 20, [5] = 100 }, { [3] = W.wallHit and 0 or 30, [4] = 130 - W.cityHP, [5] = 100, [7] = W.wallHit } } end }
 PlayersVisibility = { [0] = { IsRevealed = function(_, x) return x < 12 end, IsVisible = function() return true end } }
 PlayerConfigurations = { [0] = { GetCivilizationTypeName = function() return "CIVILIZATION_ROME" end,
