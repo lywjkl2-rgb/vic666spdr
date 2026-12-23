@@ -361,6 +361,39 @@ def test_asks_player_when_forcing_fails(civ):
     assert "유닛에 명령을" in civ.eval("LABEL.StatusLabel")
 
 
+def test_waits_for_movement_at_turn_start(civ):
+    army(civ, 3)
+    civ.execute("W.lag = 0.3")
+    clicks(civ, 2)
+    civ.eval("Run")(25)
+    turns = {e["turn"] for e in orders(civ, "muster")}
+    assert {1, 2, 3, 4, 5} <= turns  # no turn is ended before the units could move
+
+
+def test_attackers_spread_around_the_city(civ):
+    army(civ)
+    place(civ, *AT_RALLY)
+    civ.execute("W.war = true; W.lossy = true")  # walk up, but do not fight
+    clicks(civ, 2)
+    civ.eval("Run")(40)
+    zone = {(10, 15), (11, 15), (9, 15), (10, 16), (10, 14), (11, 16), (9, 14)}
+    at = [(u.x, u.y) for u in civ.eval("UNITS").values()]
+    ring = [p for p in at if p in zone]
+    steps = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1)]
+    closed = {(x + dx, y + dy) for x, y in ring for dx, dy in steps}
+    assert zone <= closed
+    assert report.summarise(events(civ))["errors"] == []
+
+
+def test_stops_after_victory(civ):
+    clicks(civ, 2)
+    civ.eval("Run")(5)
+    civ.execute('Fire("TeamVictory", 0, 2)')
+    n = len(requests(civ))
+    civ.eval("Run")(10)
+    assert len(requests(civ)) == n and "승리" in civ.eval("LABEL.StatusLabel")
+
+
 def test_goes_straight_for_oligarchy():
     lua = (MOD / "SpeedrunBot.lua").read_text()
     civics = lua.split("local CIVIC_PRIORITY = {")[1].split("}")[0]

@@ -1,6 +1,7 @@
 -- Minimal stand-in for the parts of Civ VI's UI-context API the bot calls.
 -- It checks the bot's logic, NOT that the real game behaves the same way.
 LOG, REQUESTS, LABEL = {}, {}, {}
+CLOCK = 0
 W = { turn = 1, active = true, tech = -1, civic = -1, techs = {}, block = nil, breakResearch = false,
 	slots = {}, gov = 0, govOpen = false, pantheon = false, titles = 0, cost = 35, changed = false, policyForm = 1, policyCalls = 0, canBuy = false, war = false, warForm = 1, warCalls = 0, cityHP = 100, lossy = false, idle = false, buildDrops = 0, stuck = false }
 print = function(s) LOG[#LOG + 1] = s end
@@ -54,10 +55,10 @@ function Fire(n, ...) handlers[n](...) end
 CITIES, UNITS = {}, {}
 local function members(list) return { Members = function() return ipairs(list) end,
 	FindID = function(_, id) for _, u in ipairs(list) do if u.id == id then return u end end end,
-	GetFirstReadyUnit = function() for _, u in ipairs(list) do if u.ready then return u end end end } end
+	GetFirstReadyUnit = function() for _, u in ipairs(list) do if u.ready and u:GetMovesRemaining() > 0 then return u end end end } end
 function AddUnit(id, kind, x, y)
 	local u = { id = id, x = x, y = y, ready = true, moves = 2, damage = 0 }
-	function u:GetMovesRemaining() return self.moves end
+	function u:GetMovesRemaining() return CLOCK < (W.lagUntil or 0) and 0 or self.moves end
 	function u:GetDamage() return self.damage end
 	function u:GetComponentID() return self end
 	function u:GetID() return self.id end
@@ -76,7 +77,12 @@ local function addCity(x, y)
 	function c:GetBuildQueue() return { GetCurrentProductionTypeHash = function() return c.prod end, CanProduce = function() return true end } end
 	CITIES[#CITIES + 1] = c
 end
-local function dist(a, b, c, d) return math.max(math.abs(a - c), math.abs(b - d)) end
+-- Hex distance for the six directions in DIRS below.
+local function dist(a, b, c, d)
+	local dx, dy = a - c, b - d
+	if dx * dy >= 0 then return math.max(math.abs(dx), math.abs(dy)) end
+	return math.abs(dx) + math.abs(dy)
+end
 local P = {}
 function P:IsTurnActive() return W.active end
 function P:GetID() return 0 end
@@ -156,10 +162,14 @@ UI = {
 	RequestAction = function(a, p) REQUESTS[#REQUESTS + 1] = a
 		if W.frozen and not (p and p.REASON == "UserForced" and not W.noForce) then return end
 		W.turn = W.turn + 1
+		W.lagUntil = W.lag and CLOCK + W.lag
 		for _, u in ipairs(UNITS) do u.ready = true; u.moves = 2 end
 		Fire("LocalPlayerTurnBegin") end,
 }
-CityManager = { CanStartCommand = function(_, _, p) return W.canBuy or (W.poor and p[1] == GameInfo.Units.UNIT_SCOUT.Hash) end,
+DefenseTypes = { DISTRICT_GARRISON = 0 }
+SIEGE = false
+CityManager = { GetDistrictAt = function() return { IsUnderSiege = function() return SIEGE end, GetDamage = function() return 100 - W.cityHP end } end,
+	CanStartCommand = function(_, _, p) return W.canBuy or (W.poor and p[1] == GameInfo.Units.UNIT_SCOUT.Hash) end,
 	RequestCommand = function(_, _, p) REQUESTS[#REQUESTS + 1] = "buy"; W.canBuy = false
 		AddUnit(3, p[1] == GameInfo.Units.UNIT_SETTLER.Hash and "UNIT_SETTLER" or "UNIT_WARRIOR", 6, 6) end, RequestOperation = function(c, _, p) REQUESTS[#REQUESTS + 1] = "build"
 	if W.buildDrops > 0 then W.buildDrops = W.buildDrops - 1 else c.prod = p[1] or p[2] end end }
@@ -197,4 +207,4 @@ for _, n in ipairs({ "StatusLabel", "CapsLabel", "ToggleButton" }) do
 end
 OPEN = {}
 ContextPtr = { LookUpControl = function(_, path) return { IsHidden = function() return not OPEN[path] end } end, SetHide = function() end, SetUpdate = function(_, f) Update = f end }
-function Run(seconds) for _ = 1, seconds * 10 do Update(0.1) end end
+function Run(seconds) for _ = 1, seconds * 10 do CLOCK = CLOCK + 0.1; Update(0.1) end end

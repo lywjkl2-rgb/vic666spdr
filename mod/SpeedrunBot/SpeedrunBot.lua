@@ -26,6 +26,8 @@ local WEIGHT = {
 	heal = 1.5,                    -- per point healed by pillaging
 	loot = 25,                     -- pillaging for gold, science, culture or faith
 }
+local SIEGE_STEPS = 2              -- detour, in movement points, worth making per extra tile closed off around the city
+local SETTLE_SECONDS = 0.4         -- after a turn begins, until units have their movement back
 local ATTACK_SECONDS = 4           -- attacks are animated, their result shows up late
 local RETRY_SECONDS = 1.5          -- wait this long for an order to take effect
 local MAX_ATTEMPTS = 4             -- then ask the player
@@ -70,7 +72,10 @@ local m_asked = {}                 -- decision key -> { n = attempts, at = time,
 local m_fields = {}                -- walking distances to a plot, computed once per turn
 local m_committed = {}             -- unitID -> sent to the front
 local m_failedAttacks = {}         -- "unitID>plot" the game refused this turn
-local m_moved = {}                 -- unitID -> already moved this turn
+local m_attacked = {}              -- unitID -> already attacked this turn
+local m_siegeSpots = {}            -- unitID -> plot next to the enemy capital it is heading for
+local m_siegeLogged = nil
+local m_over = false               -- the game has been won or lost
 local m_rally = nil                -- { x, y, tx, ty }: where the army gathers for that target
 local m_assault = false            -- true: everybody advances; false: gather at the rally point
 local m_forced = nil               -- forced end-turn requests this turn
@@ -790,6 +795,7 @@ local function TargetsInReach(unit, reach)
 end
 
 local function PlanAttack(unit)
+	if m_attacked[unit:GetID()] then return nil end
 	local info = UnitInfo(unit)
 	local ranged = (info.RangedCombat or 0) > 0
 	local hurt = unit:GetDamage() >= HURT
@@ -924,14 +930,76 @@ local function ReachablePlots(unit)
 end
 
 -- One turn's walk towards (x, y). Only ever gets closer; waits if everything closer is taken.
-local function PlanStep(unit, name, x, y)
+local function PlanStep(unit, name, x, y, city)
 	local field = Field(x, y)
 	local best, bestDistance = nil, field[Map.GetPlot(unit:GetX(), unit:GetY()):GetIndex()] or 1e9
 	for _, plot in ipairs(ReachablePlots(unit)) do
 		local d = field[plot:GetIndex()]
-		if d and (d > 0 or name ~= "advance") and d < bestDistance then best, bestDistance = plot, d end
+		if d and d < bestDistance and not (city and plot:GetX() == city.x and plot:GetY() == city.y) then best, bestDistance = plot, d end
 	end
 	if best then return PlanMove(unit, name, best:GetX(), best:GetY()) end
+end
+
+-- A city heals 20 a turn unless all six tiles around it are occupied by us, in our units' zone of
+-- control, or impassable. Tiles next to a plot that a unit standing there controls:
+local function ZoneOf(plot, visit)
+	visit(plot)
+	for dir = 0, 5 do
+		local n = Map.GetAdjacentPlot(plot:GetX(), plot:GetY(), dir)
+		-- Zone of control does not reach across a river.
+		if n and not (plot.IsRiverCrossingToPlot and plot:IsRiverCrossingToPlot(n)) then visit(n) end
+	end
+end
+
+-- The plot next to the city from which this unit closes off the most, for the shortest walk.
+local function SiegeSpot(unit, target)
+	local id, ring, open = unit:GetID(), {}, {}
+	for dir = 0, 5 do
+		local plot = Map.GetAdjacentPlot(target.x, target.y, dir)
+		if plot and not plot:IsImpassable() then
+			ring[#ring + 1] = plot
+			open[plot:GetIndex()] = true
+		end
+	end
+	local mine, foreign = OccupiedPlots()
+	local claimed = {}
+	for _, other in Players[Me()]:GetUnits():Members() do
+		if other:GetID() ~= id and IsArmy(other) then
+			local at = Map.GetPlot(other:GetX(), other:GetY())
+			local claim = m_committed[other:GetID()] and m_siegeSpots[other:GetID()]
+			if claim then
+				claimed[claim] = true
+				at = Map.GetPlotByIndex(claim)
+			end
+			ZoneOf(at, function(p) open[p:GetIndex()] = nil end)
+		end
+	end
+	local here = Map.GetPlot(unit:GetX(), unit:GetY()):GetIndex()
+	local best, bestScore
+	for _, plot in ipairs(ring) do
+		local index = plot:GetIndex()
+		local key = plot:GetX() .. "," .. plot:GetY()
+		local steps = Field(plot:GetX(), plot:GetY())[here]
+		if steps and not plot:IsWater() and not claimed[index] and not foreign[key]
+			and (index == here or not mine[key]) then
+			local gain = 0
+			ZoneOf(plot, function(p) if open[p:GetIndex()] then gain = gain + 1 end end)
+			local score = SIEGE_STEPS * gain - steps + (m_siegeSpots[id] == index and 1 or 0)
+			if not best or score > bestScore then best, bestScore = plot, score end
+		end
+	end
+	return best
+end
+
+local function LogSiege(player)
+	local target = m_assault and FindTarget()
+	if not target or not AtWarWith(target.player) then return end
+	local district = CityManager.GetDistrictAt(target.x, target.y)
+	if not district then return end
+	local state = Turn() .. tostring(district:IsUnderSiege())
+	if state == m_siegeLogged then return end
+	m_siegeLogged = state
+	Log("siege", { closed = district:IsUnderSiege(), damage = district:GetDamage(DefenseTypes.DISTRICT_GARRISON) })
 end
 
 -- A wounded unit prefers an enemy farm it can reach over a long walk home.
@@ -953,7 +1021,6 @@ local function Destination(unit)
 end
 
 local function PlanCampaign(unit)
-	if m_moved[unit:GetID()] then return nil end
 	local spot, name = Destination(unit)
 	if not spot then return nil end
 	if name == "retreat" then
@@ -961,6 +1028,18 @@ local function PlanCampaign(unit)
 		if heal and heal > 0 then return nil end   -- on a farm already: pillage it next turn
 		local forage = Try("plan_forage", function() return PlanForage(unit) end)
 		if forage then return forage end
+	end
+	if name == "advance" then
+		if Distance(unit, spot) <= 1 then return nil end
+		if Distance(unit, spot) <= RALLY_DISTANCE then
+			local plot = Try("siege_spot", function() return SiegeSpot(unit, spot) end)
+			if plot then
+				m_siegeSpots[unit:GetID()] = plot:GetIndex()
+				local step = PlanStep(unit, name, plot:GetX(), plot:GetY(), spot)
+				if step then return step end
+			end
+		end
+		return PlanStep(unit, name, spot.x, spot.y, spot)
 	end
 	-- At the rally point everybody closes up to the middle, or the first ones would block the last.
 	return PlanStep(unit, name, spot.x, spot.y)
@@ -1049,7 +1128,7 @@ local function DoUnits(player)
 		local moved = player:GetUnits():FindID(move.id)
 		if move.attack then
 			-- An attack leaves the unit in place but uses up movement (or loses the unit).
-			local struck = not moved or moved:GetMovesRemaining() ~= move.moves
+			local struck = m_attacked[move.id] or not moved or moved:GetMovesRemaining() ~= move.moves
 				or moved:GetX() ~= move.x or moved:GetY() ~= move.y
 			if not struck and m_clock - move.at < ATTACK_SECONDS then return true end
 			if not struck then m_failedAttacks[move.id .. ">" .. move.target] = true end
@@ -1060,7 +1139,6 @@ local function DoUnits(player)
 			Log("move_failed", { id = move.id, target = move.target })
 		elseif moved then
 			Confirm("move")
-			m_moved[move.id] = true
 		end
 		m_pendingMove = nil
 	end
@@ -1117,6 +1195,7 @@ local function DoEndTurn()
 		if Waiting() then return end   -- an order is still being retried
 		-- A unit that accepts no order (path blocked by somebody) must not hold up the game:
 		-- end the turn the way Shift+Enter does.
+		if m_clock - m_turnStart < END_TURN_RETRY_SECONDS then return end
 		if block == "ENDTURN_BLOCKING_UNITS" and (m_forced or 0) < MAX_ATTEMPTS then
 			m_forced = (m_forced or 0) + 1
 			m_endTurnAt = m_clock
@@ -1229,7 +1308,9 @@ end
 
 local function Tick()
 	local player = Players[Me()]
-	if not player or not player:IsTurnActive() then return end
+	if m_over or not player or not player:IsTurnActive() then return end
+	-- Units get their movement back a moment after the turn begins; ending it before wastes the turn.
+	if m_clock - m_turnStart < SETTLE_SECONDS then return end
 	-- The next turn can look active before it has begun; orders given then would be forgotten.
 	if m_endTurnAt and m_clock - m_endTurnAt < END_TURN_RETRY_SECONDS then return end
 	Confirm("tick")
@@ -1251,6 +1332,7 @@ local function Tick()
 	if Try("promotions", function() return DoPromotions(player) end) then return end
 	Try("phase", function() UpdatePhase(player) end)
 	if Try("war", function() return DoWar(player) end) then return end
+	Try("siege_log", function() LogSiege(player) end)
 	if Try("units", function() return DoUnits(player) end) then return end
 	Try("end_turn", DoEndTurn)
 end
@@ -1286,7 +1368,7 @@ local function OnTurnBegin()
 	if m_endTurnAt then Confirm("end_turn") end
 	m_endTurnAt, m_lastBlock = nil, nil
 	m_turnStart = m_clock
-	m_unitOrders, m_asked, m_badPlots, m_moved = {}, {}, {}, {}
+	m_unitOrders, m_asked, m_badPlots, m_attacked = {}, {}, {}, {}
 	m_fields, m_failedAttacks = {}, {}
 	m_pendingMove, m_problem, m_forced = nil, nil, nil
 	Try("state", LogState)
@@ -1306,6 +1388,7 @@ local function SetMode(mode)
 	local wasOff = m_mode == OFF
 	m_mode = mode
 	m_lastAdvice = nil
+	m_over = false
 	Try("ui_button", function() Controls.ToggleButton:SetText("BOT: " .. m_mode) end)
 	SetStatus(m_mode == OFF and "꺼짐" or "시작")
 	if wasOff and m_mode ~= OFF then
@@ -1325,7 +1408,7 @@ local function Subscribe(name, handler)
 end
 
 local function Initialize()
-	Log("loaded", { version = 8 })
+	Log("loaded", { version = 9 })
 	ContextPtr:SetHide(false)
 	ContextPtr:SetUpdate(OnUpdate)
 	Controls.ToggleButton:RegisterCallback(Mouse.eLClick, function()
@@ -1336,6 +1419,8 @@ local function Initialize()
 	Subscribe("TeamVictory", function(team, victory)
 		local mine = Try("team", function() return Players[Me()]:GetTeam() end)
 		Log("victory", { team = team, victory = victory, won = (team == mine) })
+		m_over = true
+		SetStatus((team == mine and "승리! T" or "패배 T") .. Turn())
 	end)
 	-- What the player does by hand, as material for tuning the bot.
 	Subscribe("UnitMoveComplete", function(who, unitID, x, y)
@@ -1344,6 +1429,7 @@ local function Initialize()
 	Subscribe("Combat", function(r)
 		local a, d = r[CombatResultParameters.ATTACKER], r[CombatResultParameters.DEFENDER]
 		local from, to = a[CombatResultParameters.ID], d[CombatResultParameters.ID]
+		if from.player == Me() then m_attacked[from.id] = true end
 		if from.player == Me() or to.player == Me() then
 			Log("combat", { attacker = from.player, unit = from.id, defender = to.player, mode = m_mode,
 				taken = a[CombatResultParameters.DAMAGE_TO], dealt = d[CombatResultParameters.DAMAGE_TO] })
