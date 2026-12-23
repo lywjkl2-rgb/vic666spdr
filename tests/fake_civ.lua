@@ -2,7 +2,7 @@
 -- It checks the bot's logic, NOT that the real game behaves the same way.
 LOG, REQUESTS, LABEL = {}, {}, {}
 W = { turn = 1, active = true, tech = -1, civic = -1, techs = {}, block = nil, breakResearch = false,
-	slots = {}, gov = 0, govOpen = false, pantheon = false, titles = 0, cost = 35, changed = false, policyForm = 1, policyCalls = 0, canBuy = false, idle = false, buildDrops = 0, stuck = false }
+	slots = {}, gov = 0, govOpen = false, pantheon = false, titles = 0, cost = 35, changed = false, policyForm = 1, policyCalls = 0, canBuy = false, war = false, warForm = 1, warCalls = 0, cityHP = 100, lossy = false, idle = false, buildDrops = 0, stuck = false }
 print = function(s) LOG[#LOG + 1] = s end
 local function rows(list, key)
 	local t = {}
@@ -27,13 +27,18 @@ GameInfo = {
 	GameSpeeds = { [1] = { GameSpeedType = "GAMESPEED_ONLINE" } },
 }
 Locale = { Lookup = function(s) return s end }
-PlayerOperations = { PARAM_TECH_TYPE = 1, PARAM_CIVIC_TYPE = 2, PARAM_INSERT_MODE = 3, VALUE_EXCLUSIVE = 4, PARAM_BELIEF_TYPE = 6, PARAM_GOVERNOR_TYPE = 7, APPOINT_GOVERNOR = "governor", ASSIGN_GOVERNOR = "assign", PARAM_PLAYER_ONE = 8, PARAM_CITY_DEST = 9, FOUND_PANTHEON = "pantheon", RESEARCH = "research", PROGRESS_CIVIC = "civic" }
+PlayerOperations = { PARAM_TECH_TYPE = 1, PARAM_CIVIC_TYPE = 2, PARAM_INSERT_MODE = 3, VALUE_EXCLUSIVE = 4, PARAM_BELIEF_TYPE = 6, PARAM_GOVERNOR_TYPE = 7, APPOINT_GOVERNOR = "governor", ASSIGN_GOVERNOR = "assign", PARAM_PLAYER_ONE = 8, PARAM_PLAYER_TWO = 10, DIPLOMACY_DECLARE_WAR = "war", PARAM_CITY_DEST = 9, FOUND_PANTHEON = "pantheon", RESEARCH = "research", PROGRESS_CIVIC = "civic" }
 CityOperationTypes = { PARAM_UNIT_TYPE = 1, PARAM_BUILDING_TYPE = 2, PARAM_INSERT_MODE = 3, PARAM_MILITARY_FORMATION_TYPE = 5, VALUE_EXCLUSIVE = 4, BUILD = "build" }
 CityCommandTypes = { PARAM_UNIT_TYPE = 1, PARAM_MILITARY_FORMATION_TYPE = 2, PARAM_YIELD_TYPE = 3, PURCHASE = "buy" }
 POPUPS_CLOSED = 0
 LuaEvents = { SpeedrunBot_ClosePopups = function() POPUPS_CLOSED = POPUPS_CLOSED + 1 end }
+UnitOperationMoveModifiers = { ATTACK = 16, MOVE_IGNORE_UNEXPLORED_DESTINATION = 64 }
+CombatTypes = { RANGED = 1 }
+CombatResultParameters = { ATTACKER = 1, DEFENDER = 2, DAMAGE_TO = 3, FINAL_DAMAGE_TO = 4, MAX_HIT_POINTS = 5, ID = 6 }
+UnitCommandTypes = { PROMOTE = "promote", PARAM_PROMOTION_TYPE = 1 }
+UnitCommandResults = { PROMOTIONS = 1 }
 MilitaryFormationTypes = { STANDARD_MILITARY_FORMATION = 0 }
-UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", FOUND_CITY = "found", MOVE_TO = "move", FORTIFY = "fortify", SKIP_TURN = "skip" }
+UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", PARAM_MODIFIERS = "mod", RANGE_ATTACK = "range", FOUND_CITY = "found", MOVE_TO = "move", FORTIFY = "fortify", SKIP_TURN = "skip" }
 EndTurnBlockingTypes = { NO_ENDTURN_BLOCKING = 0, ENDTURN_BLOCKING_PANTHEON = 9, ENDTURN_BLOCKING_GOVERNOR_IDLE = 10 }
 ActionTypes = { ACTION_ENDTURN = "end" }
 Mouse = { eLClick = 1, eRClick = 2 }
@@ -46,7 +51,10 @@ local function members(list) return { Members = function() return ipairs(list) e
 	FindID = function(_, id) for _, u in ipairs(list) do if u.id == id then return u end end end,
 	GetFirstReadyUnit = function() for _, u in ipairs(list) do if u.ready then return u end end end } end
 function AddUnit(id, kind, x, y)
-	local u = { id = id, x = x, y = y, ready = true }
+	local u = { id = id, x = x, y = y, ready = true, moves = 2, damage = 0 }
+	function u:GetMovesRemaining() return self.moves end
+	function u:GetDamage() return self.damage end
+	function u:GetComponentID() return self end
 	function u:GetID() return self.id end
 	function u:GetX() return self.x end
 	function u:GetY() return self.y end
@@ -90,11 +98,37 @@ function P:GetCulture() return { GetProgressingCivic = function() return W.civic
 function P:GetGovernors() return { CanAppoint = function() return W.titles > 0 end, HasGovernor = function() return W.idle end,
 	GetGovernor = function() return { GetAssignedCity = function() return nil end } end } end
 function P:GetReligion() return { CanCreatePantheon = function() return W.pantheon end } end
+function P:IsMajor() return true end
+function P:GetDiplomacy() return { IsAtWarWith = function(_, id) return id == 1 and W.war end } end
 Players = { [0] = P }
-PlayerManager = { GetAlive = function() return { P } end }
-PlayersVisibility = { [0] = { IsRevealed = function(_, x) return x < 12 end } }
+ALIVE = { P }
+PlayerManager = { GetAlive = function() return ALIVE end }
+ENEMY_CITIES = {}
+function AddEnemy(x, y)
+	local c = {}
+	function c:GetX() return x end
+	function c:GetY() return y end
+	function c:IsOriginalCapital() return true end
+	ENEMY_CITIES[1] = c
+	local e = {}
+	function e:GetID() return 1 end
+	function e:IsMajor() return true end
+	function e:GetCities() return members(ENEMY_CITIES) end
+	function e:GetUnits() return members({}) end
+	Players[1] = e
+	ALIVE = { P, e }
+end
+local function declare()
+	W.warCalls = W.warCalls + 1
+	if W.warCalls >= W.warForm then W.war = true end
+end
+DiplomacyManager = { RequestSession = function() REQUESTS[#REQUESTS + 1] = "session"; declare() end }
+CombatManager = { SimulateAttackInto = function(u)
+	return { { [3] = 20, [4] = W.lossy and 100 or u.damage + 20, [5] = 100 }, { [3] = 30, [4] = 130 - W.cityHP, [5] = 100 } } end }
+PlayersVisibility = { [0] = { IsRevealed = function(_, x) return x < 12 end, IsVisible = function() return true end } }
 PlayerConfigurations = { [0] = { GetCivilizationTypeName = function() return "CIVILIZATION_ROME" end,
-	GetLeaderTypeName = function() return "LEADER_TRAJAN" end, GetHandicapTypeID = function() return 7 end } }
+	GetLeaderTypeName = function() return "LEADER_TRAJAN" end, GetHandicapTypeID = function() return 7 end },
+	[1] = { GetCivilizationShortDescription = function() return "NETHERLANDS" end } }
 GameConfiguration = { GetGameSpeedType = function() return 1 end }
 Options = { GetAppOption = function() return 0 end }
 Game = { GetReligion = function() return { IsInSomePantheon = function() return false end } end, GetLocalPlayer = function() return 0 end, GetCurrentGameTurn = function() return W.turn end }
@@ -103,23 +137,32 @@ Map = { GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlo
 		IsImpassable = function() return false end, GetOwner = function() return -1 end, IsFreshWater = function() return false end } end }
 UI = {
 	RequestPlayerOperation = function(_, op, p) REQUESTS[#REQUESTS + 1] = op
-		if op == "research" then W.tech = p[1] - 1001 elseif op == "assign" then if p[9] == 1 then W.idle, W.block = false, nil end elseif op == "governor" then if p[7] == 0 then W.titles = W.titles - 1 end elseif op == "pantheon" then W.pantheon = false else W.civic = p[2] - 1001 end end,
+		if op == "research" then W.tech = p[1] - 1001 elseif op == "war" then declare() elseif op == "assign" then if p[9] == 1 then W.idle, W.block = false, nil end elseif op == "governor" then if p[7] == 0 then W.titles = W.titles - 1 end elseif op == "pantheon" then W.pantheon = false else W.civic = p[2] - 1001 end end,
 	CanEndTurn = function() return true end,
 	RequestAction = function(a) REQUESTS[#REQUESTS + 1] = a
 		W.turn = W.turn + 1
-		for _, u in ipairs(UNITS) do u.ready = true end
+		for _, u in ipairs(UNITS) do u.ready = true; u.moves = 2 end
 		Fire("LocalPlayerTurnBegin") end,
 }
 CityManager = { CanStartCommand = function() return W.canBuy end,
-	RequestCommand = function() REQUESTS[#REQUESTS + 1] = "buy"; W.canBuy = false; AddUnit(3, "UNIT_SETTLER", 6, 6) end, RequestOperation = function(c, _, p) REQUESTS[#REQUESTS + 1] = "build"
+	RequestCommand = function(_, _, p) REQUESTS[#REQUESTS + 1] = "buy"; W.canBuy = false
+		AddUnit(3, p[1] == GameInfo.Units.UNIT_SETTLER.Hash and "UNIT_SETTLER" or "UNIT_WARRIOR", 6, 6) end, RequestOperation = function(c, _, p) REQUESTS[#REQUESTS + 1] = "build"
 	if W.buildDrops > 0 then W.buildDrops = W.buildDrops - 1 else c.prod = p[1] or p[2] end end }
 UnitManager = {
+	CanStartCommand = function(u) return u.promo, { { 77 } } end,
+	RequestCommand = function(u, op, p) REQUESTS[#REQUESTS + 1] = op; u.promo = false; u.got = p[1] end,
 	CanStartOperation = function(u, op)
 		if op ~= "found" then return true end
 		for _, c in ipairs(CITIES) do if dist(c:GetX(), c:GetY(), u.x, u.y) < 4 then return false end end
 		return true end,
 	RequestOperation = function(u, op, p) REQUESTS[#REQUESTS + 1] = op
 		if op == "found" then addCity(u.x, u.y); for i, v in ipairs(UNITS) do if v == u then table.remove(UNITS, i) break end end
+		elseif op == "move" and p.mod then
+			REQUESTS[#REQUESTS] = "attack"
+			if W.stuck then return end
+			u.moves, u.ready, u.damage = 0, false, u.damage + 20
+			W.cityHP = W.cityHP - 30
+			if W.cityHP <= 0 then ENEMY_CITIES[1] = nil; Fire("TeamVictory", 0, 2) end
 		elseif op == "move" then if not W.stuck then u.x, u.y = p.x, p.y; u.ready = u.id == 3 end
 		else u.ready = false end end,
 }

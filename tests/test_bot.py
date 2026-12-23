@@ -164,6 +164,7 @@ def test_policy_set_by_player_is_not_marked_ok(civ):
 
 
 def test_buys_settler_and_uses_it(civ):
+    civ.execute("W.turn = 60")  # expansion only starts once the rush window is over
     clicks(civ, 2)
     civ.eval("Run")(3)
     civ.execute("W.canBuy = true")
@@ -199,6 +200,79 @@ def test_log_keeps_korean_text(civ):
     clicks(civ, 1)
     civ.eval("Run")(3)
     assert "도시 건설" in next(e for e in events(civ) if e["ev"] == "advice")["text"]
+
+
+def army(civ, n=4):
+    civ.execute("UNITS[2].x, UNITS[2].y = 3, 3; AddEnemy(10, 15)")
+    for i in range(n - 1):
+        civ.execute(f'AddUnit({10 + i}, "UNIT_WARRIOR", {i}, 2)')
+
+
+def orders(civ, kind):
+    return [e for e in events(civ) if e["ev"] == "unit" and e["order"] == kind]
+
+
+@pytest.mark.parametrize("form", [1, 3])
+def test_rush_musters_declares_war_and_wins(civ, form):
+    army(civ)
+    civ.execute(f"W.warForm = {form}")
+    clicks(civ, 2)
+    civ.eval("Run")(40)
+    s = report.summarise(events(civ))
+    assert {"war", "attack"} <= set(s["capabilities"])
+    assert s["victory"][0]["won"] and s["errors"] == []
+    spots = [e["to"] for e in orders(civ, "muster")]
+    assert len(spots) >= 4 and len(set(spots[:4])) == 4  # nobody sent to the same plot
+
+
+def test_no_war_with_too_few_units(civ):
+    army(civ, 3)
+    clicks(civ, 2)
+    civ.eval("Run")(20)
+    assert not civ.eval("W.war") and orders(civ, "attack") == []
+
+
+def test_advice_never_declares_war(civ):
+    army(civ)
+    civ.execute("for _, u in ipairs(UNITS) do u.x, u.y = 8 + u.id % 3, 12 end")
+    clicks(civ, 1)
+    civ.eval("Run")(5)
+    assert "전쟁 선포: NETHERLANDS" in civ.eval("LABEL.StatusLabel")
+    assert requests(civ) == []
+
+
+def test_does_not_make_suicidal_attacks(civ):
+    army(civ)
+    civ.execute("W.war = true; W.lossy = true")
+    clicks(civ, 2)
+    civ.eval("Run")(10)
+    assert orders(civ, "attack") == [] and orders(civ, "advance")
+
+
+def test_ignored_attack_does_not_hang(civ):
+    army(civ)
+    civ.execute("W.war = true")
+    clicks(civ, 2)
+    civ.eval("Run")(1)
+    civ.execute("for _, u in ipairs(UNITS) do u.x, u.y = 9, 14 end; W.stuck = true")
+    turn = civ.eval("W.turn")
+    civ.eval("Run")(120)
+    assert civ.eval("W.turn") > turn and any(e["ev"] == "attack_failed" for e in events(civ))
+
+
+def test_promotes_units(civ):
+    civ.execute("UNITS[2].promo = true")
+    clicks(civ, 2)
+    civ.eval("Run")(5)
+    assert requests(civ).count("promote") == 1
+
+
+def test_rush_spends_gold_on_units(civ):
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    civ.execute("W.canBuy = true")
+    civ.eval("Run")(5)
+    assert next(e for e in events(civ) if e["ev"] == "purchase")["item"] == "UNIT_WARRIOR"
 
 
 def test_places_idle_governor(civ):
