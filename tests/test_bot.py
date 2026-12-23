@@ -636,6 +636,66 @@ def test_suggests_where_to_send_envoys(civ):
     assert "Bologna" in civ.eval("Envoys()")
 
 
+def lone_warrior(civ, damage, *enemies, level=1):
+    # Greece v17: warriors attacked at 57 to 76 health and got two or three blows on the enemy's turn.
+    army(civ, 2)
+    civ.execute(f"W.war, W.field = true, true; UNITS[2].x, UNITS[2].y, UNITS[2].damage, UNITS[2].level = 8, 10, {damage}, {level}")
+    for x, y, *kind in enemies:
+        civ.execute(f"AddEnemyUnit({x}, {y}, '{(kind or ['UNIT_WARRIOR'])[0]}')")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    return [e for e in events(civ) if e["ev"] == "unit" and e["id"] == 2 and e["turn"] == 1]
+
+
+def test_runs_when_the_next_blows_would_kill(civ):
+    done = lone_warrior(civ, 45, (9, 10), (9, 11))
+    assert done[0]["order"] == "flee"
+
+
+def test_healthy_unit_fights_on(civ):
+    done = lone_warrior(civ, 0, (9, 10))
+    assert done[0]["order"] == "attack"
+
+
+@pytest.mark.parametrize("level, attacks", [(1, True), (4, False)])
+def test_veterans_take_fewer_risks(civ, level, attacks):
+    done = lone_warrior(civ, 30, (9, 10), level=level)
+    assert any(e["order"] == "attack" for e in done) == attacks
+
+
+def test_wounded_run_instead_of_pillaging_a_mine(civ):
+    civ.execute("FARMS['8,10'] = 1")
+    done = lone_warrior(civ, 70, (9, 10))
+    assert done[0]["order"] == "flee"
+
+
+def test_plunders_a_trade_route(civ):
+    done = lone_warrior(civ, 0, (9, 10, "UNIT_TRADER"))
+    assert [e["order"] for e in done][:2] == ["rob", "plunder"]
+
+
+@pytest.mark.parametrize("damage, asked", [(0, 0), (40, 1)])
+def test_keeps_a_promotion_until_it_heals(civ, damage, asked):
+    civ.execute("W.defence = 20")
+    army(civ, 2)
+    civ.execute(f"W.war = true; UNITS[2].damage, UNITS[2].promo = {damage}, true; AddEnemyUnit(UNITS[2].x + 1, UNITS[2].y)")
+    clicks(civ, 2)
+    civ.eval("Run")(2)
+    assert len([e for e in events(civ) if e["ev"] == "promote" and e["turn"] == 1]) == asked
+
+
+def test_waits_for_archers_against_a_real_army(civ):
+    army(civ, 9)
+    place(civ, *AT_RALLY, (5, 10), (5, 12), (7, 12))
+    civ.execute("for i = 0, 1 do AddEnemyUnit(12, 15 + i) end; W.turn = 8")
+    clicks(civ, 2)
+    civ.eval("Run")(4)
+    assert not civ.eval("W.war")
+    civ.execute("AddUnit(60, 'UNIT_ARCHER', 5, 9); AddUnit(61, 'UNIT_ARCHER', 6, 9)")
+    civ.eval("Run")(6)
+    assert civ.eval("W.war")
+
+
 def test_weak_unit_does_not_attack(civ):
     army(civ, 6)
     place(civ, *AT_RALLY)

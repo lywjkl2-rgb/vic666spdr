@@ -19,6 +19,7 @@ GameInfo = {
 		{ UnitType = "UNIT_SCOUT", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 10, Cost = 30 },
 		{ UnitType = "UNIT_SPEARMAN", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 25, Cost = 65 },
 		{ UnitType = "UNIT_BATTERING_RAM", FormationClass = "FORMATION_CLASS_SUPPORT", Combat = 0, Cost = 65 },
+		{ UnitType = "UNIT_TRADER", MakeTradeRoute = true, FormationClass = "FORMATION_CLASS_CIVILIAN", Combat = 0 },
 		{ UnitType = "UNIT_BUILDER", FormationClass = "FORMATION_CLASS_CIVILIAN", Combat = 0, BuildCharges = 3, Cost = 50 },
 		{ UnitType = "UNIT_ARCHER", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 15, RangedCombat = 25, Range = 2, Cost = 60,
 			PromotionClass = "PROMOTION_CLASS_RANGED" } }, "UnitType"),
@@ -26,7 +27,7 @@ GameInfo = {
 	Resources = rows({ { R = "RESOURCE_IRON", ResourceClassType = "RESOURCECLASS_STRATEGIC" } }, "R"),
 	CivilizationTraits = rows({ { CivilizationType = "CIVILIZATION_ROME", TraitType = "TRAIT_ROME" } }, "CivilizationType"),
 	LeaderTraits = rows({ { LeaderType = "LEADER_TRAJAN", TraitType = "TRAIT_TRAJAN" } }, "LeaderType"),
-	UnitOperations = rows({ { T = "UNITOPERATION_PILLAGE" }, { T = "UNITOPERATION_SKIP_TURN" } }, "T"),
+	UnitOperations = rows({ { T = "UNITOPERATION_PILLAGE" }, { T = "UNITOPERATION_PLUNDER_TRADE_ROUTE" }, { T = "UNITOPERATION_SKIP_TURN" } }, "T"),
 	Improvements = rows({ { T = "IMPROVEMENT_FARM", PlunderType = "PLUNDER_HEAL", PlunderAmount = 50 },
 		{ T = "IMPROVEMENT_MINE", PlunderType = "PLUNDER_SCIENCE", PlunderAmount = 25 } }, "T"),
 	Buildings = rows({ { BuildingType = "BUILDING_MONUMENT" } }, "BuildingType"),
@@ -76,6 +77,7 @@ function AddUnit(id, kind, x, y)
 	local u = { id = id, x = x, y = y, ready = true, moves = 2, damage = 0 }
 	function u:GetMovesRemaining() return CLOCK < (W.lagUntil or 0) and 0 or self.moves end
 	function u:GetDamage() return self.damage end
+	function u:GetExperience() return { GetLevel = function() return self.level or 1 end } end
 	function u:GetComponentID() return self end
 	function u:GetMaxMoves() return 2 end
 	function u:IsReadyToMove() return self.ready and self:GetMovesRemaining() > 0 end
@@ -241,6 +243,12 @@ UnitManager = {
 	RequestCommand = function(u, op, p) REQUESTS[#REQUESTS + 1] = op; if op == "upgrade" then u.old = false return end u.promo = false; u.got = p[1] end,
 	CanStartOperation = function(u, op, _, p)
 		if W.frozen then return false end
+		if op == GameInfo.UnitOperations.UNITOPERATION_PLUNDER_TRADE_ROUTE.Hash then
+			for _, e in ipairs(ENEMY_UNITS) do
+				if e:GetUnitType() == "UNIT_TRADER" and e:GetX() == u.x and e:GetY() == u.y then return u.moves > 0 end
+			end
+			return false
+		end
 		if op == "improve" and p.imp and W.noTech then return false end
 		if op == "improve" then return true, { { 0 }, 0 } end
 		if op ~= "found" then return true end

@@ -4,7 +4,7 @@
 -- It only reads what the player can see.
 -- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
 
-local VERSION = 17
+local VERSION = 18
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -53,7 +53,7 @@ local BLIND_TURN = 20              -- no enemy city seen by then: march on their
 local TIRED = 50                   -- damage at which a unit rests instead of exploring
 local THREAT_DISTANCE = 3          -- enemies this close to one of our cities are fought off
 local DEFEND_DISTANCE = 8          -- by the units this close to them
-local DEFENDERS_FREE = 2           -- enemy units the normal army copes with; one more of ours for each beyond
+local DEFENDERS_FREE = 0           -- enemy units the normal army copes with; one more of ours for each beyond
 local SHAKY_LOYALTY = 90           -- a city falling below this gets a governor, moved there if need be
 local GOVERNOR_STAY = 10           -- turns before a governor may be moved again
 local STEP_DETOUR = 6              -- extra distance worth walking to take a city on the way to the enemy capital
@@ -65,6 +65,14 @@ local STAGE_TURNS = 2              -- or until nobody new has arrived for this l
 local REFIT = 40                   -- damage above which a unit heals at the rally point before the next attack
 local RAM_NEAR = 6                 -- a ram further from the city than this does not count
 local KEEP_HP = 30                 -- no attack that leaves a unit with less: the enemy finishes it off on their turn
+local HITS = 3                     -- most enemy blows a unit is expected to take in one turn
+local MAY_COME = 0.7               -- weight of a blow from an enemy that has to move up first
+local COVER = 0.25                 -- each friend next to it draws off this much of the fire
+local HEALED = 20                  -- damage down to which a unit rests once it has pulled out
+local VETERAN = 10                 -- health a unit keeps in reserve per promotion: four of them give two attacks a turn
+local PROMOTE_AT = 30              -- damage from which to take a waiting promotion: it also heals 50
+local ARCHERS_FIRST = 2            -- have this many before attacking a capital with an army around it
+local TRADER = 60                  -- worth of plundering a trade route
 local QUICK_TURNS = 2              -- a city without walls that falls this fast is taken at once, their army or not
 local HEAL_DISTANCE = 6            -- the wounded go home if our land is this close: units heal faster there
 local BURNING, FLOODING, NEAR_FIRE = 6, 2, 3   -- how many movement points it is worth to end a turn elsewhere
@@ -87,7 +95,7 @@ local PLOT_VALUE = { strategic = 30, resource = 15, hills = 8, flat = 5 }
 local MIN_CITY_DISTANCE = 4
 local SETTLE_SEARCH_RADIUS = 7
 
-local TECH_PRIORITY = { "TECH_MINING", "TECH_MASONRY", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING" }
+local TECH_PRIORITY = { "TECH_MINING", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_MASONRY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING" }
 -- Civs with cavalry of their own: chariots (strength 28, no resource needed) come first.
 local RIDER_TECH_PRIORITY = { "TECH_MINING", "TECH_THE_WHEEL", "TECH_MASONRY", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING" }
 -- Straight to Political Philosophy: Oligarchy gives melee and anti-cavalry units +4 strength.
@@ -107,7 +115,7 @@ local TEXT = {
 	tick = "모드", advise = "추천", found_city = "도시 건설", research = "연구", civic = "제도",
 	production = "생산", policy = "정책", move = "이동", end_turn = "턴 종료",
 	war = "전쟁", attack = "공격", hunt = "적 유닛 정리", advance = "전진", muster = "집결", retreat = "후퇴", pillage = "약탈", forage = "약탈하러 이동",
-	explore = "탐험", make_room = "자리 비우기", evade = "재해 피하기", improve = "시설 건설", build_move = "건설하러 이동", capture = "민간 유닛 포획", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
+	explore = "탐험", make_room = "자리 비우기", evade = "재해 피하기", flee = "도주", rob = "교역로로 이동", plunder = "교역로 약탈", improve = "시설 건설", build_move = "건설하러 이동", capture = "민간 유닛 포획", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
 }
 
 local OFF, ADVISE, AUTO = "OFF", "ADVISE", "AUTO"
@@ -149,6 +157,9 @@ local m_noBuild = {}               -- "x,y" -> turn until which builders leave i
 local m_exploring = {}             -- unitID -> { x, y } it is exploring towards
 local m_refused = {}               -- city-states the game would not let us declare war on
 local m_targetOwner = nil
+local m_healing = {}               -- unit -> resting until nearly healthy
+local m_enemies, m_enemiesAt = {}, nil   -- what can hurt us, worked out once per tick
+local m_tradeOp = nil              -- the game's name for plundering a trade route, false if there is none
 local m_quick = false              -- the city can be had now
 local m_clearing, m_focus, m_lastFight = false, nil, 0   -- enemy units first; the one to go for; turn of the last combat
 local m_health = {}                -- unit -> damage at the start of the turn plus what fighting has added
@@ -868,6 +879,7 @@ function PlanPurchase(player)
 	local archer = WantsRanged(player)
 	local full = CountArmy(player) >= math.max(MAX_ARMY, outlook and outlook.needed + WAVE_UNITS or 0)
 	local builder = not settle and not ram and not m_clearing
+		and (not m_assault or CountArmy(player) >= (outlook and outlook.needed or 0) + WAVE_UNITS)
 		and (Turn() >= BUILDER_TURN or CountArmy(player) >= (outlook and outlook.needed + WAVE_UNITS or MAX_ARMY))
 		and WantsBuilder(player) and GameInfo.Units["UNIT_BUILDER"]
 	if not settle and not ram and not archer and not builder and full then return nil end
@@ -1072,6 +1084,82 @@ function Hazard(plot)
 	return worst
 end
 
+------------------------------------------------------------------ survival
+-- Everything visible that can strike us on the enemy's next turn.
+function Enemies()
+	if m_enemiesAt == m_clock then return m_enemies end
+	m_enemies, m_enemiesAt = {}, m_clock
+	local vis = PlayersVisibility[Me()]
+	for _, p in ipairs(PlayerManager.GetAlive()) do
+		if p:GetID() ~= Me() and AtWarWith(p:GetID()) then
+			for _, u in p:GetUnits():Members() do
+				local info, x, y = UnitInfo(u), u:GetX(), u:GetY()
+				local ranged = (info.RangedCombat or 0) > 0
+				local strength = ranged and info.RangedCombat or info.Combat or 0
+				if strength > 0 and vis:IsVisible(x, y) then
+					m_enemies[#m_enemies + 1] = { x = x, y = y, strength = strength - u:GetDamage() / 10,
+						reach = ranged and (info.Range or 1) or 1, moves = ranged and 1 or math.max(1, (info.BaseMoves or 2) - 1) }
+				end
+			end
+		end
+	end
+	return m_enemies
+end
+
+-- Damage to expect on the enemy's turn when standing at (x, y). `gone` is an enemy we are about to kill.
+function Danger(unit, x, y, gone)
+	local info = UnitInfo(unit)
+	local own = (info.Combat or 0) - unit:GetDamage() / 10
+	local blows = {}
+	for _, e in ipairs(Enemies()) do
+		if not (gone and gone.x == e.x and gone.y == e.y) then
+			local d = Map.GetPlotDistance(x, y, e.x, e.y)
+			if d <= e.reach + e.moves then
+				blows[#blows + 1] = 30 * math.exp((e.strength - own) / 25) * (d <= e.reach and 1 or MAY_COME)
+			end
+		end
+	end
+	table.sort(blows, function(a, b) return a > b end)
+	local total, friends = 0, 0
+	for i = 1, math.min(HITS, #blows) do total = total + blows[i] end
+	for _, u in Players[Me()]:GetUnits():Members() do
+		if u:GetID() ~= unit:GetID() and IsArmy(u) and not m_healing[u:GetID()]
+			and Map.GetPlotDistance(x, y, u:GetX(), u:GetY()) <= 1 then friends = friends + 1 end
+	end
+	return total / (1 + COVER * friends)
+end
+
+-- Health a unit wants to have left: the more promotions, the more there is to lose.
+function Reserve(unit)
+	local level = Try("level", function() return unit:GetExperience():GetLevel() end) or 1
+	return VETERAN * math.min(4, math.max(0, level - 1))
+end
+
+function Survives(unit, x, y, health, gone)
+	return health - Danger(unit, x, y, gone) > Reserve(unit) or #Enemies() == 0
+end
+
+-- Would it be dead by the next turn if it stayed?
+function Endangered(unit)
+	return not Survives(unit, unit:GetX(), unit:GetY(), 100 - unit:GetDamage())
+end
+
+-- Away from the enemy, homewards where there is a choice.
+function PlanFlee(unit)
+	local home = NearestOwnCity(unit)
+	local here = Danger(unit, unit:GetX(), unit:GetY())
+	local best, bestScore
+	for _, plot in ipairs(ReachablePlots(unit)) do
+		local x, y = plot:GetX(), plot:GetY()
+		local danger = Danger(unit, x, y)
+		if danger < here - 5 then
+			local score = danger + 4 * (home and Map.GetPlotDistance(x, y, home.x, home.y) or 0) + 5 * Hazard(plot)
+			if not best or score < bestScore then best, bestScore = plot, score end
+		end
+	end
+	return best and PlanMove(unit, "flee", best:GetX(), best:GetY())
+end
+
 -- Off a plot that burns; off a flood plain too for those who only wait.
 function PlanEvade(unit)
 	local here = Hazard(Map.GetPlot(unit:GetX(), unit:GetY()))
@@ -1080,7 +1168,7 @@ function PlanEvade(unit)
 	for _, plot in ipairs(ReachablePlots(unit)) do
 		local danger = Hazard(plot)
 		local score = danger + Distance(unit, { x = plot:GetX(), y = plot:GetY() })
-		if danger < here and danger < NEAR_FIRE and (not best or score < bestScore) then best, bestScore = plot, score end
+		if danger < here and danger < NEAR_FIRE and Survives(unit, plot:GetX(), plot:GetY(), 100 - unit:GetDamage()) and (not best or score < bestScore) then best, bestScore = plot, score end
 	end
 	return best and PlanMove(unit, "evade", best:GetX(), best:GetY())
 end
@@ -1254,17 +1342,19 @@ function UpdatePhase(player)
 	end
 	-- Walls shrug off melee units unless a ram is there.
 	local possible = not outlook or outlook.walls <= 0 or rams > 0
-	local waiting, front, committed, soldiers = {}, 0, {}, {}
+	local waiting, front, committed, soldiers, archers = {}, 0, {}, {}, 0
 	local stage, staged = StageDistance(outlook), 0
 	for _, unit in player:GetUnits():Members() do
 		local id = unit:GetID()
-		if IsArmy(unit) and unit:GetDamage() < HURT and not Explores(unit) then
+		if unit:GetDamage() >= HURT then m_healing[id] = true elseif unit:GetDamage() <= HEALED then m_healing[id] = nil end
+		if IsArmy(unit) and IsRanged(unit) and not m_healing[id] and Distance(unit, rally) <= RALLY_RADIUS + 2 then archers = archers + 1 end
+		if IsArmy(unit) and not m_healing[id] and not Explores(unit) then
 			if m_committed[id] then
 				front, committed[id] = front + 1, true
 				soldiers[#soldiers + 1] = unit
 				-- One step further back counts too: the plots in front may all be taken.
 				if Distance(unit, target) <= stage + 1 then staged = staged + 1 end
-			elseif unit:GetDamage() < REFIT and Distance(unit, rally) <= RALLY_RADIUS + 1 then
+			elseif unit:GetDamage() < REFIT and Distance(unit, rally) <= RALLY_RADIUS + 2 then
 				waiting[#waiting + 1] = id
 			end
 		end
@@ -1275,7 +1365,11 @@ function UpdatePhase(player)
 	if assault then
 		assault = possible and (front >= REGROUP_BELOW and not outnumbered or #waiting >= needed)
 	else
-		assault = possible and #waiting >= needed
+		-- Archers do as much damage as warriors and take none back: against a real army wait for them,
+		-- but not until the walls are up.
+		local lack = outlook and outlook.defenders >= ARCHERS_FIRST and archers < ARCHERS_FIRST and Turn() < WALLS_BY_TURN
+			and not target.minor
+		assault = possible and #waiting >= needed and not lack
 	end
 	if outlook then
 		m_outlook = (target.minor and "도시국가" or target.capital and "수도" or "상대 도시") .. " 방어력 " .. math.floor(outlook.defence + 0.5) .. (outlook.walls > 0 and " + 성벽" or "")
@@ -1290,7 +1384,9 @@ function UpdatePhase(player)
 		m_storm, m_stagedAt, m_staged = false, nil, 0
 	elseif not m_storm then
 		if staged > m_staged then m_stagedAt, m_staged = Turn(), staged end
-		if m_quick or staged >= STAGE_UNITS or Turn() - m_stagedAt >= STAGE_TURNS then
+		-- After a while those present go, if they are at least half of the force; three times as long, whoever is there.
+		local waited = Turn() - m_stagedAt
+		if m_quick or staged >= STAGE_UNITS or (waited >= STAGE_TURNS and 2 * staged >= front) or waited >= 3 * STAGE_TURNS then
 			m_storm = true
 			Log("storm", { units = staged, front = front })
 		end
@@ -1375,11 +1471,12 @@ function TargetsInReach(unit, reach)
 	return out
 end
 
-function PlanAttack(unit)
+-- `last`: there is no way out, so rather go down fighting.
+function PlanAttack(unit, last)
 	if m_attacked[unit:GetID()] then return nil end
 	local info = UnitInfo(unit)
 	local ranged = (info.RangedCombat or 0) > 0
-	local hurt = unit:GetDamage() >= HURT
+	local hurt = (unit:GetDamage() >= HURT or m_healing[unit:GetID()]) and not last
 	local best, bestScore
 	local goal = FindTarget()
 	for _, t in ipairs(TargetsInReach(unit, ranged and info.Range or 1)) do
@@ -1391,6 +1488,12 @@ function PlanAttack(unit)
 		if see and t.city and see.dealt < MIN_CITY_DAMAGE and not see.kills then see = nil end
 		if see and see.taken > 0 and see.left < KEEP_HP and not see.kills
 			and not (t.city and see.hurt >= FINISH * see.health) then see = nil end
+		-- What comes on their turn counts as well. Only a city that is about to fall is worth a unit.
+		if see and not last and not (t.city and (see.kills or m_quick or see.hurt >= FINISH * see.health)) then
+			local moves = see.kills and not ranged and not t.city
+			if not Survives(unit, moves and t.x or unit:GetX(), moves and t.y or unit:GetY(),
+				ranged and 100 - unit:GetDamage() or see.left, see.kills and t or nil) then see = nil end
+		end
 		-- Units in the open first, or they cut down whoever stands at the city.
 		if see and t.city and m_clearing and not see.kills and see.hurt < FINISH * see.health then see = nil end
 		if see and ranged and not CanOrder(unit, UnitOperationTypes.RANGE_ATTACK,
@@ -1434,6 +1537,9 @@ end
 function PlanPillage(unit)
 	local heal, loot = LootAt(Map.GetPlot(unit:GetX(), unit:GetY()), unit)
 	local op = heal and Operation("UNITOPERATION_PILLAGE")
+	-- The wounded pillage only what heals them, and only if that saves them. Otherwise they run.
+	if heal and heal <= 0 and (unit:GetDamage() >= HURT or m_healing[unit:GetID()] or Endangered(unit)) then return nil end
+	if heal and heal > 0 and not Survives(unit, unit:GetX(), unit:GetY(), 100 - unit:GetDamage() + heal) then return nil end
 	local score = heal and WEIGHT.heal * heal + WEIGHT.loot * loot or 0
 	-- Healing a scratch is not worth the turn or the farm.
 	if op and score >= WEIGHT.loot and CanOrder(unit, op) then
@@ -1447,6 +1553,8 @@ function PlanAction(unit)
 	local pillage = Try("plan_pillage", function() return PlanPillage(unit) end)
 	if pillage and (not attack or pillage.score > attack.score) then return pillage end
 	if not attack or (not attack.city and not attack.see.kills) then
+		local rob = Try("plan_rob", function() return PlanRob(unit) end)
+		if rob then return rob end
 		local capture = Try("plan_capture", function() return PlanCapture(unit) end)
 		if capture then return capture end
 	end
@@ -1610,10 +1718,15 @@ function PlanStep(unit, name, x, y, city, keep)
 	-- Among the plots that bring us closer, rather one where no flood or fire is due. Those who have
 	-- all but arrived at a waiting place stay on safe ground instead of closing up.
 	local best, bestDistance = nil, 1e9
-	local arrived = name == "muster" and Distance(unit, { x = x, y = y }) <= RALLY_RADIUS + 1
+	local arrived = name == "muster" and Distance(unit, { x = x, y = y }) <= RALLY_RADIUS + 2
 	if arrived then bestDistance = here + Hazard(Map.GetPlot(unit:GetX(), unit:GetY())) end
+	local health, risk = 100 - unit:GetDamage(), nil
+	local careful = IsArmy(unit) and #Enemies() > 0 and not (m_quick and m_committed[unit:GetID()])
+	if careful then risk = Danger(unit, unit:GetX(), unit:GetY()) end
 	for _, plot in ipairs(ReachablePlots(unit)) do
 		local steps = field[plot:GetIndex()]
+		if careful and steps and steps < here and Danger(unit, plot:GetX(), plot:GetY()) > risk
+			and not Survives(unit, plot:GetX(), plot:GetY(), health) then steps = nil end
 		local d = steps and steps + Hazard(plot)
 		if d and steps < here and d < bestDistance and not (keep and Map.GetPlotDistance(plot:GetX(), plot:GetY(), x, y) < keep)
 			and not (city and plot:GetX() == city.x and plot:GetY() == city.y) then best, bestDistance = plot, d end
@@ -1722,7 +1835,7 @@ function PlanForage(unit)
 	local best, bestHeal
 	for _, plot in ipairs(ReachablePlots(unit)) do
 		local heal = LootAt(plot, unit) or 0
-		if heal > (bestHeal or 0) then best, bestHeal = plot, heal end
+		if heal > (bestHeal or 0) and Survives(unit, plot:GetX(), plot:GetY(), 100 - unit:GetDamage()) then best, bestHeal = plot, heal end
 	end
 	if best then return PlanMove(unit, "forage", best:GetX(), best:GetY()) end
 end
@@ -1731,7 +1844,7 @@ end
 function CloserGuards(unit, x, y, d)
 	local n = 0
 	for _, u in Players[Me()]:GetUnits():Members() do
-		if IsArmy(u) and u:GetDamage() < REFIT and not (m_assault and m_committed[u:GetID()]) then
+		if IsArmy(u) and u:GetDamage() < REFIT and not m_healing[u:GetID()] and not (m_assault and m_committed[u:GetID()]) then
 			local other = Map.GetPlotDistance(u:GetX(), u:GetY(), x, y)
 			if other < d or (other == d and u:GetID() < unit:GetID()) then n = n + 1 end
 		end
@@ -1771,7 +1884,7 @@ function NearestOwnCity(unit)
 end
 
 function Destination(unit)
-	if unit:GetDamage() < REFIT and not (m_assault and m_committed[unit:GetID()]) then
+	if unit:GetDamage() < REFIT and not m_healing[unit:GetID()] and not (m_assault and m_committed[unit:GetID()]) then
 		local threat = Try("threat", function() return FindThreat(unit) end)
 		if threat then return threat, "defend" end
 	end
@@ -1779,8 +1892,8 @@ function Destination(unit)
 	local target = FindTarget()
 	local rally = target and FindRally(Players[Me()], target)
 	if not rally then return nil end
-	if m_assault and m_committed[unit:GetID()] and AtWarWith(target.player) then return target, "advance" end
-	if unit:GetDamage() < HURT then return rally, "muster" end
+	if m_assault and m_committed[unit:GetID()] and not m_healing[unit:GetID()] and AtWarWith(target.player) then return target, "advance" end
+	if unit:GetDamage() < HURT and not m_healing[unit:GetID()] then return rally, "muster" end
 	local home = NearestOwnCity(unit)
 	return home and Distance(unit, home) <= HEAL_DISTANCE and home or rally, "retreat"
 end
@@ -1798,11 +1911,18 @@ function PlanStepBack(unit)
 end
 
 function PlanCampaign(unit)
+	-- Everything worth hitting has been hit by now: those who would not live through the enemy's turn leave.
+	if not (m_quick and m_committed[unit:GetID()]) and Try("endangered", function() return Endangered(unit) end) then
+		local flee = Try("flee", function() return PlanFlee(unit) end)
+		if flee then return flee end
+		local last = Try("last_stand", function() return PlanAttack(unit, true) end)
+		if last then return last end
+	end
 	local spot, name = Destination(unit)
 	if not spot then return nil end
 	if name == "retreat" then
 		local heal = LootAt(Map.GetPlot(unit:GetX(), unit:GetY()), unit)
-		if heal and heal > 0 then return nil end   -- on a farm already: pillage it next turn
+		if heal and heal > 0 and not Endangered(unit) then return nil end   -- on a farm already: pillage it next turn
 		local forage = Try("plan_forage", function() return PlanForage(unit) end)
 		if forage then return forage end
 	end
@@ -1886,7 +2006,7 @@ function MarchOrder(player)
 			local spot = Destination(unit)
 			local at = Map.GetPlot(unit:GetX(), unit:GetY()):GetIndex()
 			-- The wounded leave first: their plot is what the others are waiting for.
-			list[#list + 1] = { unit = unit, d = unit:GetDamage() >= HURT and -1 or spot and Field(spot.x, spot.y)[at] or 1e9 }
+			list[#list + 1] = { unit = unit, d = (unit:GetDamage() >= HURT or m_healing[unit:GetID()]) and -1 or spot and Field(spot.x, spot.y)[at] or 1e9 }
 		end
 	end
 	table.sort(list, function(a, b)
@@ -1917,6 +2037,8 @@ function DoPromotions(player)
 		if IsArmy(unit) then
 			local ok, results = UnitManager.CanStartCommand(unit, UnitCommandTypes.PROMOTE, true, true)
 			local list = ok and results and results[UnitCommandResults.PROMOTIONS]
+			-- Promoting heals 50 but costs the turn: with the enemy close, keep it until it is needed.
+			if list and #list > 0 and unit:GetDamage() < PROMOTE_AT and InDanger(unit:GetX(), unit:GetY()) then list = nil end
 			if list and #list > 0 then
 				local may = MayAsk("promote" .. unit:GetID())
 				if may then
@@ -2045,9 +2167,50 @@ function WantsBuilder(player)
 	return false
 end
 
+function TradeOperation()
+	if m_tradeOp == nil then
+		m_tradeOp = false
+		for row in GameInfo.UnitOperations() do
+			local name = row.OperationType or row.T or ""
+			if name:find("PLUNDER") and name:find("TRADE") then m_tradeOp = row.Hash end
+		end
+		Log("trade_operation", { found = m_tradeOp and true or false })
+	end
+	return m_tradeOp
+end
+
+-- Enemy traders carry gold: stand on one and plunder the route.
+function PlanRob(unit)
+	local op = not IsRanged(unit) and unit:GetDamage() < HURT and not m_healing[unit:GetID()] and TradeOperation()
+	if not op then return nil end
+	if CanOrder(unit, op) then return { name = "plunder", op = op, score = TRADER } end
+	if unit:GetMovesRemaining() < 2 then return nil end        -- arriving without movement left is no use: it travels on
+	local reach, guarded, traders = {}, {}, {}
+	for _, id in pairs(UnitManager.GetReachableMovement(unit) or {}) do reach[id] = true end
+	for _, p in ipairs(PlayerManager.GetAlive()) do
+		if p:GetID() ~= Me() then
+			for _, u in p:GetUnits():Members() do
+				local at = { x = u:GetX(), y = u:GetY() }
+				if (UnitInfo(u).Combat or 0) > 0 then guarded[at.x .. "," .. at.y] = true
+				elseif UnitInfo(u).MakeTradeRoute and AtWarWith(p:GetID()) and PlayersVisibility[Me()]:IsVisible(at.x, at.y)
+					and Distance(unit, at) == 1 then traders[#traders + 1] = at end
+			end
+		end
+	end
+	local mine = OccupiedPlots()
+	for _, at in ipairs(traders) do
+		local key = at.x .. "," .. at.y
+		if not guarded[key] and not mine[key] and not m_badPlots[key] and reach[Map.GetPlot(at.x, at.y):GetIndex()]
+			and Survives(unit, at.x, at.y, 100 - unit:GetDamage()) then
+			local plan = PlanMove(unit, "rob", at.x, at.y)
+			if plan then plan.score = TRADER return plan end
+		end
+	end
+end
+
 -- Builders and settlers of an enemy change sides when a soldier walks onto them.
 function PlanCapture(unit)
-	if IsRanged(unit) or unit:GetDamage() >= HURT then return nil end
+	if IsRanged(unit) or unit:GetDamage() >= HURT or m_healing[unit:GetID()] then return nil end
 	local reach, guarded = {}, {}
 	for _, id in pairs(UnitManager.GetReachableMovement(unit) or {}) do reach[id] = true end
 	local list = {}
@@ -2068,7 +2231,7 @@ function PlanCapture(unit)
 		if not guarded[at.x .. "," .. at.y] and not m_badPlots[at.x .. "," .. at.y] then
 			local p = { [UnitOperationTypes.PARAM_X] = at.x, [UnitOperationTypes.PARAM_Y] = at.y,
 				[UnitOperationTypes.PARAM_MODIFIERS] = UnitOperationMoveModifiers.ATTACK }
-			if CanOrder(unit, UnitOperationTypes.MOVE_TO, p) then
+			if Survives(unit, at.x, at.y, 100 - unit:GetDamage()) and CanOrder(unit, UnitOperationTypes.MOVE_TO, p) then
 				return { name = "capture", op = UnitOperationTypes.MOVE_TO, params = p, x = at.x, y = at.y }
 			end
 		end
