@@ -13,7 +13,9 @@ GameInfo = {
 	Technologies = rows({ { TechnologyType = "TECH_POTTERY", c = 10 }, { TechnologyType = "TECH_MINING", c = 20 } }, "TechnologyType"),
 	Civics = rows({ { CivicType = "CIVIC_CODE_OF_LAWS", c = 5 } }, "CivicType"),
 	Units = rows({ { UnitType = "UNIT_SETTLER", FoundCity = true, FormationClass = "FORMATION_CLASS_CIVILIAN", Combat = 0 },
-		{ UnitType = "UNIT_WARRIOR", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 20 } }, "UnitType"),
+		{ UnitType = "UNIT_WARRIOR", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 20, Cost = 40 },
+		{ UnitType = "UNIT_SCOUT", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 10, Cost = 30 },
+		{ UnitType = "UNIT_SPEARMAN", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 25, Cost = 65 } }, "UnitType"),
 	Buildings = rows({ { BuildingType = "BUILDING_MONUMENT" } }, "BuildingType"),
 	Policies = rows({ { PolicyType = "POLICY_DISCIPLINE", GovernmentSlotType = "SLOT_MILITARY" },
 		{ PolicyType = "POLICY_GOD_KING", GovernmentSlotType = "SLOT_ECONOMIC" },
@@ -132,7 +134,7 @@ PlayerConfigurations = { [0] = { GetCivilizationTypeName = function() return "CI
 GameConfiguration = { GetGameSpeedType = function() return 1 end }
 Options = { GetAppOption = function() return 0 end }
 Game = { GetReligion = function() return { IsInSomePantheon = function() return false end } end, GetLocalPlayer = function() return 0 end, GetCurrentGameTurn = function() return W.turn end }
-Map = { GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlotByIndex = function(i)
+Map = { GetPlot = function() return { GetOwner = function() return -1 end } end, GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlotByIndex = function(i)
 	return { GetX = function() return i % 20 end, GetY = function() return math.floor(i / 20) end, IsWater = function() return false end,
 		IsImpassable = function() return false end, GetOwner = function() return -1 end, IsFreshWater = function() return false end } end }
 UI = {
@@ -144,7 +146,7 @@ UI = {
 		for _, u in ipairs(UNITS) do u.ready = true; u.moves = 2 end
 		Fire("LocalPlayerTurnBegin") end,
 }
-CityManager = { CanStartCommand = function() return W.canBuy end,
+CityManager = { CanStartCommand = function(_, _, p) return W.canBuy or (W.poor and p[1] == GameInfo.Units.UNIT_SCOUT.Hash) end,
 	RequestCommand = function(_, _, p) REQUESTS[#REQUESTS + 1] = "buy"; W.canBuy = false
 		AddUnit(3, p[1] == GameInfo.Units.UNIT_SETTLER.Hash and "UNIT_SETTLER" or "UNIT_WARRIOR", 6, 6) end, RequestOperation = function(c, _, p) REQUESTS[#REQUESTS + 1] = "build"
 	if W.buildDrops > 0 then W.buildDrops = W.buildDrops - 1 else c.prod = p[1] or p[2] end end }

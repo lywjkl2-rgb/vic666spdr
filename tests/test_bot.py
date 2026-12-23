@@ -202,7 +202,7 @@ def test_log_keeps_korean_text(civ):
     assert "도시 건설" in next(e for e in events(civ) if e["ev"] == "advice")["text"]
 
 
-def army(civ, n=4):
+def army(civ, n=5):
     civ.execute("UNITS[2].x, UNITS[2].y = 3, 3; AddEnemy(10, 15)")
     for i in range(n - 1):
         civ.execute(f'AddUnit({10 + i}, "UNIT_WARRIOR", {i}, 2)')
@@ -221,12 +221,41 @@ def test_rush_musters_declares_war_and_wins(civ, form):
     s = report.summarise(events(civ))
     assert {"war", "attack"} <= set(s["capabilities"])
     assert s["victory"][0]["won"] and s["errors"] == []
-    spots = [e["to"] for e in orders(civ, "muster")]
-    assert len(spots) >= 4 and len(set(spots[:4])) == 4  # nobody sent to the same plot
+    by_unit = {}
+    for e in orders(civ, "muster"):
+        by_unit.setdefault(e["id"], set()).add(e["to"])
+    assert len(by_unit) >= 4 and all(len(v) == 1 for v in by_unit.values())  # nobody wavers
+    assert len(set.union(*by_unit.values())) == len(by_unit)  # nor shares a plot
+
+
+def test_nobody_attacks_alone_during_war(civ):
+    army(civ, 2)
+    civ.execute("W.war = true")
+    clicks(civ, 2)
+    civ.eval("Run")(20)
+    assert orders(civ, "muster") and orders(civ, "advance") == orders(civ, "attack") == []
+
+
+def test_fortified_units_join_and_wounded_retreat(civ):
+    army(civ)
+    civ.execute("W.war = true; for _, u in ipairs(UNITS) do u.ready = false; u.x, u.y = 6, 11 end")
+    civ.execute("UNITS[3].damage = 70; UNITS[3].x, UNITS[3].y = 9, 14; AddUnit(20, 'UNIT_WARRIOR', 6, 11)")
+    clicks(civ, 2)
+    civ.eval("Run")(2)
+    assert civ.eval("W.turn") == 1 and orders(civ, "advance")
+    civ.eval("Run")(3)
+    assert [e["id"] for e in orders(civ, "retreat")][:1] == [10]
+
+
+def test_saves_gold_instead_of_buying_scouts(civ):
+    civ.execute("W.poor = true")
+    clicks(civ, 2)
+    civ.eval("Run")(10)
+    assert "buy" not in requests(civ)
 
 
 def test_no_war_with_too_few_units(civ):
-    army(civ, 3)
+    army(civ, 4)
     clicks(civ, 2)
     civ.eval("Run")(20)
     assert not civ.eval("W.war") and orders(civ, "attack") == []
