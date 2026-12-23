@@ -73,7 +73,9 @@ local function addCity(x, y)
 	function c:GetID() return self.id end
 	function c:GetX() return x end
 	function c:GetY() return y end
-	function c:GetAssignedGovernor() return nil end
+	function c:GetAssignedGovernor() return W.governed and W.governed[self.id] or nil end
+	function c:GetCulturalIdentity() return { GetLoyalty = function() return W.loyalty and W.loyalty[c.id] or 100 end,
+		GetLoyaltyPerTurn = function() return W.loyalty and W.loyalty[c.id] and -5 or 0 end } end
 	function c:GetName() return "CITY" .. self.id end
 	function c:GetBuildQueue() return { GetCurrentProductionTypeHash = function() return c.prod end, CanProduce = function() return true end } end
 	CITIES[#CITIES + 1] = c
@@ -108,19 +110,23 @@ function P:GetCulture() return { GetProgressingCivic = function() return W.civic
 	GetCurrentGovernment = function() return W.gov end, IsGovernmentUnlocked = function() return W.govOpen end,
 	RequestChangeGovernment = function(_, hash) REQUESTS[#REQUESTS + 1] = "government"; W.gov = hash - 1001 end } end
 function P:GetGovernors() return { CanAppoint = function() return W.titles > 0 end, HasGovernor = function() return W.idle end,
-	GetGovernor = function() return { GetAssignedCity = function() return nil end } end } end
+	GetGovernor = function() return { GetAssignedCity = function() return W.governed and CITIES[1] or nil end } end } end
 function P:GetReligion() return { CanCreatePantheon = function() return W.pantheon end } end
 function P:IsMajor() return true end
 function P:GetDiplomacy() return { IsAtWarWith = function(_, id) return id == 1 and W.war end } end
 Players = { [0] = P }
 ALIVE = { P }
 PlayerManager = { GetAlive = function() return ALIVE end }
-ENEMY_CITIES = {}
+ENEMY_CITIES, ENEMY_UNITS = {}, {}
+function AddEnemyUnit(x, y)
+	ENEMY_UNITS[#ENEMY_UNITS + 1] = { GetX = function() return x end, GetY = function() return y end,
+		GetUnitType = function() return "UNIT_WARRIOR" end, GetID = function() return 900 end }
+end
 function AddEnemy(x, y)
 	local c = {}
 	function c:GetX() return x end
 	function c:GetY() return y end
-	function c:IsOriginalCapital() return true end
+	function c:IsOriginalCapital() return not W.lesser end
 	function c:GetDistrictID() return 7 end
 	ENEMY_CITIES[1] = c
 	local e = {}
@@ -134,7 +140,7 @@ function AddEnemy(x, y)
 			GetDamage = function(_, kind) return kind == 1 and 0 or 100 - W.cityHP end }
 	end } end
 	function e:GetCities() return members(ENEMY_CITIES) end
-	function e:GetUnits() return members({}) end
+	function e:GetUnits() return members(ENEMY_UNITS) end
 	Players[1] = e
 	ALIVE = { P, e }
 end
@@ -148,10 +154,12 @@ CombatManager = { SimulateAttackInto = function(u)
 PlayersVisibility = { [0] = { IsRevealed = function(_, x) return x < 12 end, IsVisible = function() return true end } }
 PlayerConfigurations = { [0] = { GetCivilizationTypeName = function() return "CIVILIZATION_ROME" end,
 	GetLeaderTypeName = function() return "LEADER_TRAJAN" end, GetHandicapTypeID = function() return 7 end },
-	[1] = { GetCivilizationShortDescription = function() return "NETHERLANDS" end } }
+	[1] = { GetCivilizationShortDescription = function() return "NETHERLANDS" end,
+		GetCivilizationTypeName = function() return W.free and "CIVILIZATION_FREE_CITIES" or "CIVILIZATION_NETHERLANDS" end } }
 GameConfiguration = { GetGameSpeedType = function() return 1 end }
 Options = { GetAppOption = function() return 0 end }
 Game = { GetReligion = function() return { IsInSomePantheon = function() return false end } end, GetLocalPlayer = function() return 0 end, GetCurrentGameTurn = function() return W.turn end }
+OWNED = {}   -- "x,y" -> owner; borders of player 1 are closed in peace
 WALLS, FARMS = {}, {}   -- "x,y" -> true / improvement index
 Map = { GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlotByIndex = function(i)
 	local x, y = i % 20, math.floor(i / 20)
@@ -159,14 +167,14 @@ Map = { GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlo
 	return { GetX = function() return x end, GetY = function() return y end, IsWater = function() return false end,
 		GetIndex = function() return i end, GetMovementCost = function() return 1 end,
 		GetImprovementType = function() return FARMS[key] or -1 end, IsImprovementPillaged = function() return false end,
-		IsImpassable = function() return WALLS[key] or false end, GetOwner = function() return FARMS[key] and 1 or -1 end,
+		IsImpassable = function() return WALLS[key] or false end, GetOwner = function() return OWNED[key] or FARMS[key] and 1 or -1 end,
 		IsFreshWater = function() return false end } end }
 function Map.GetPlot(x, y) if x >= 0 and y >= 0 and x < 20 and y < 20 then return Map.GetPlotByIndex(y * 20 + x) end end
 local DIRS = { [0] = { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { -1, -1 } }
 function Map.GetAdjacentPlot(x, y, dir) return Map.GetPlot(x + DIRS[dir][1], y + DIRS[dir][2]) end
 UI = {
 	RequestPlayerOperation = function(_, op, p) REQUESTS[#REQUESTS + 1] = op
-		if op == "research" then W.tech = p[1] - 1001 elseif op == "war" then declare() elseif op == "assign" then if p[9] == 1 then W.idle, W.block = false, nil end elseif op == "governor" then if p[7] == 0 then W.titles = W.titles - 1 end elseif op == "pantheon" then W.pantheon = false else W.civic = p[2] - 1001 end end,
+		if op == "research" then W.tech = p[1] - 1001 elseif op == "war" then declare() elseif op == "assign" then W.assigned = p[9]; if p[9] == 1 then W.idle, W.block = false, nil end elseif op == "governor" then if p[7] == 0 then W.titles = W.titles - 1 end elseif op == "pantheon" then W.pantheon = false else W.civic = p[2] - 1001 end end,
 	CanEndTurn = function() return true end,
 	RequestAction = function(a, p) REQUESTS[#REQUESTS + 1] = a
 		if W.frozen and not (p and p.REASON == "UserForced" and not W.noForce) then return end
@@ -188,7 +196,7 @@ UnitManager = {
 	GetReachableMovement = function(u)
 		local out = {}
 		for dir = 0, 5 do local p = Map.GetAdjacentPlot(u.x, u.y, dir)
-			if p and not p.IsImpassable() then out[#out + 1] = p.GetIndex() end end
+			if p and not p.IsImpassable() and not (OWNED[p.GetX() .. "," .. p.GetY()] and not W.war) then out[#out + 1] = p.GetIndex() end end
 		return out end,
 	CanStartCommand = function(u) return u.promo, { { 77 } } end,
 	RequestCommand = function(u, op, p) REQUESTS[#REQUESTS + 1] = op; u.promo = false; u.got = p[1] end,

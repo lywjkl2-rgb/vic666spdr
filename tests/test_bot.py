@@ -182,7 +182,7 @@ def test_closes_popups_only_in_auto_even_between_turns(civ):
     assert civ.eval("POPUPS_CLOSED") >= 4
 
 
-@pytest.mark.parametrize("name", ["NaturalWonderPopup", "BoostUnlockedPopup", "TechCivicCompletedPopup"])
+@pytest.mark.parametrize("name", ["NaturalWonderPopup", "NaturalDisasterPopup", "BoostUnlockedPopup", "TechCivicCompletedPopup"])
 def test_popup_hook_closes_only_when_visible(name):
     lua = LuaRuntime()
     lua.execute("""
@@ -432,12 +432,121 @@ def test_leaves_city_state_alone(civ, why):
     assert not civ.eval("W.war") and orders(civ, "attack") == []
 
 
+def test_goes_on_after_founding_more_cities(civ):
+    # Poland: a third city made the bot forget the city-state it was gathering against.
+    army(civ, 6)
+    civ.execute("W.minor = true; W.turn = 12")
+    clicks(civ, 2)
+    civ.eval("Run")(6)
+    civ.execute("AddUnit(40, 'UNIT_SETTLER', 1, 7); AddUnit(41, 'UNIT_SETTLER', 5, 0)")
+    civ.eval("Run")(10)
+    assert civ.eval("#CITIES") == 3
+    assert [e["at"] for e in events(civ) if e["ev"] == "target"] == ["10,15"]
+
+
+def test_army_comes_before_settlers_with_a_city_state_near(civ):
+    army(civ, 2)
+    civ.execute("W.minor = true; W.turn = 12")
+    clicks(civ, 2)
+    civ.eval("Run")(8)
+    civ.execute("CITIES[1].prod = 0")
+    civ.eval("Run")(3)
+    items = [e["item"] for e in events(civ) if e["ev"] == "production"]
+    assert items == ["UNIT_SCOUT", "UNIT_WARRIOR"]  # the scout looks for the real enemy
+
+
+def test_well_defended_city_state_is_left_alone(civ):
+    # Egypt: six warriors against a city-state with five units around it.
+    army(civ, 9)
+    civ.execute("W.minor = true; W.turn = 12; for i = 0, 4 do AddEnemyUnit(9 + i % 2, 16 + i % 3) end")
+    clicks(civ, 2)
+    civ.eval("Run")(20)
+    assert not civ.eval("W.war")
+
+
+def test_takes_back_a_city_that_broke_away(civ):
+    army(civ, 9)
+    civ.execute("W.minor, W.free, W.war, W.turn = true, true, true, 40")
+    clicks(civ, 2)
+    civ.eval("Run")(1)
+    civ.execute("AddUnit(40, 'UNIT_SETTLER', 1, 7); AddUnit(41, 'UNIT_SETTLER', 5, 0)")
+    civ.eval("Run")(60)
+    assert orders(civ, "attack") and civ.eval("W.kept") == 2
+
+
+def test_attacks_another_city_when_the_capital_is_unseen(civ):
+    army(civ, 9)
+    civ.execute("W.lesser = true")
+    clicks(civ, 2)
+    civ.eval("Run")(40)
+    assert civ.eval("W.war") and orders(civ, "attack")
+
+
+def test_marches_on_borders_when_no_city_is_seen(civ):
+    # Gaul: closed borders hid the enemy's cities for 20 turns.
+    army(civ, 12)
+    civ.execute("""W.turn = 20; ENEMY_CITIES[1] = nil
+        for x = 0, 19 do for y = 14, 19 do OWNED[x .. ',' .. y] = 1 end end""")
+    clicks(civ, 2)
+    civ.eval("Run")(60)
+    assert civ.eval("W.war")
+    assert report.summarise(events(civ))["errors"] == []
+
+
+def test_closed_border_is_noticed_and_avoided(civ):
+    army(civ, 1)
+    civ.execute("""ENEMY_CITIES[1] = nil; W.turn = 1
+        PlayersVisibility[0].IsRevealed = function(_, x, y) return y < 9 end
+        for x = 0, 19 do for y = 7, 19 do OWNED[x .. ',' .. y] = 1 end end""")
+    clicks(civ, 2)
+    civ.eval("Run")(30)
+    assert len([e for e in events(civ) if e["ev"] == "closed_border"]) == 1
+    assert not any(e["ev"] == "move_failed" for e in events(civ))
+
+
+def test_units_come_home_to_defend(civ):
+    army(civ, 3)
+    civ.execute("W.war = true; AddEnemyUnit(6, 7)")
+    clicks(civ, 2)
+    civ.eval("Run")(5)
+    assert orders(civ, "defend")
+
+
+def test_wounded_unit_rests_instead_of_exploring(civ):
+    civ.execute("UNITS[2].damage = 70")
+    clicks(civ, 2)
+    civ.eval("Run")(4)
+    assert orders(civ, "explore") == [] and orders(civ, "fortify")
+
+
+def test_governor_moves_to_the_city_about_to_break_away(civ):
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    civ.execute("AddUnit(3, 'UNIT_SETTLER', 1, 7)")
+    civ.eval("Run")(4)
+    civ.execute("W.idle = true; W.governed = { [1] = 1 }; W.loyalty = { [2] = 60 }")
+    civ.eval("Run")(4)
+    assert civ.eval("W.assigned") == 2
+    assert len([e for e in events(civ) if e["ev"] == "place_governor"]) == 1
+
+
+def test_builds_one_scout_while_the_enemy_is_unknown(civ):
+    civ.execute("W.turn = 5")
+    clicks(civ, 2)
+    civ.eval("Run")(4)
+    civ.execute("CITIES[1].prod = 0")
+    civ.eval("Run")(4)
+    items = [e["item"] for e in events(civ) if e["ev"] == "production"]
+    assert items == ["UNIT_SCOUT", "UNIT_WARRIOR"]
+
+
 def test_ignores_a_capital_across_the_sea(civ):
     army(civ)
     civ.execute("for x = 0, 19 do WALLS[x .. ',9'] = true end")
+    civ.execute("PlayersVisibility[0].IsRevealed = function(_, x, y) return y < 19 end")
     clicks(civ, 2)
     civ.eval("Run")(20)
-    assert not civ.eval("W.war") and orders(civ, "muster") == [] and orders(civ, "explore")
+    assert not civ.eval("W.war") and orders(civ, "muster") == []
 
 
 def test_waits_for_movement_at_turn_start(civ):
