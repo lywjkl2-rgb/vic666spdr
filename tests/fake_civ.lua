@@ -16,7 +16,8 @@ GameInfo = {
 	Units = rows({ { UnitType = "UNIT_SETTLER", FoundCity = true, FormationClass = "FORMATION_CLASS_CIVILIAN", Combat = 0 },
 		{ UnitType = "UNIT_WARRIOR", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 20, Cost = 40 },
 		{ UnitType = "UNIT_SCOUT", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 10, Cost = 30 },
-		{ UnitType = "UNIT_SPEARMAN", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 25, Cost = 65 } }, "UnitType"),
+		{ UnitType = "UNIT_SPEARMAN", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 25, Cost = 65 },
+		{ UnitType = "UNIT_BATTERING_RAM", FormationClass = "FORMATION_CLASS_SUPPORT", Combat = 0, Cost = 65 } }, "UnitType"),
 	UnitOperations = rows({ { T = "UNITOPERATION_PILLAGE" }, { T = "UNITOPERATION_SKIP_TURN" } }, "T"),
 	Improvements = rows({ { T = "IMPROVEMENT_FARM", PlunderType = "PLUNDER_HEAL", PlunderAmount = 50 },
 		{ T = "IMPROVEMENT_MINE", PlunderType = "PLUNDER_SCIENCE", PlunderAmount = 25 } }, "T"),
@@ -120,10 +121,17 @@ function AddEnemy(x, y)
 	function c:GetX() return x end
 	function c:GetY() return y end
 	function c:IsOriginalCapital() return true end
+	function c:GetDistrictID() return 7 end
 	ENEMY_CITIES[1] = c
 	local e = {}
 	function e:GetID() return 1 end
 	function e:IsMajor() return true end
+	function e:GetDistricts() return { FindID = function(_, id)
+		if id ~= 7 then return nil end
+		return { IsUnderSiege = function() return SIEGE end, GetDefenseStrength = function() return W.defence or 20 end,
+			GetMaxDamage = function(_, kind) return kind == 1 and (W.walls or 0) or 200 end,
+			GetDamage = function(_, kind) return kind == 1 and 0 or 100 - W.cityHP end }
+	end } end
 	function e:GetCities() return members(ENEMY_CITIES) end
 	function e:GetUnits() return members({}) end
 	Players[1] = e
@@ -166,9 +174,9 @@ UI = {
 		for _, u in ipairs(UNITS) do u.ready = true; u.moves = 2 end
 		Fire("LocalPlayerTurnBegin") end,
 }
-DefenseTypes = { DISTRICT_GARRISON = 0 }
+DefenseTypes = { DISTRICT_GARRISON = 0, DISTRICT_OUTER = 1 }
 SIEGE = false
-CityManager = { GetDistrictAt = function() return { IsUnderSiege = function() return SIEGE end, GetDamage = function() return 100 - W.cityHP end } end,
+CityManager = {
 	CanStartCommand = function(_, _, p) return W.canBuy or (W.poor and p[1] == GameInfo.Units.UNIT_SCOUT.Hash) end,
 	RequestCommand = function(_, _, p) REQUESTS[#REQUESTS + 1] = "buy"; W.canBuy = false
 		AddUnit(3, p[1] == GameInfo.Units.UNIT_SETTLER.Hash and "UNIT_SETTLER" or "UNIT_WARRIOR", 6, 6) end, RequestOperation = function(c, _, p) REQUESTS[#REQUESTS + 1] = "build"

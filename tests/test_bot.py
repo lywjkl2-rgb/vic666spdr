@@ -361,6 +361,56 @@ def test_asks_player_when_forcing_fails(civ):
     assert "유닛에 명령을" in civ.eval("LABEL.StatusLabel")
 
 
+def test_stronger_city_needs_more_units(civ):
+    army(civ)
+    place(civ, *AT_RALLY)
+    civ.execute("W.defence = 33")
+    clicks(civ, 2)
+    civ.eval("Run")(10)
+    assert not civ.eval("W.war") and "집결 6/13" in civ.eval("LABEL.StatusLabel")
+    civ.execute("for i = 20, 27 do AddUnit(i, 'UNIT_WARRIOR', 6, 11) end")
+    civ.eval("Run")(10)
+    assert civ.eval("W.war")
+    assert report.summarise(events(civ))["errors"] == []
+
+
+def test_walls_wait_for_a_ram_which_never_walks_alone(civ):
+    army(civ, 8)
+    place(civ, *AT_RALLY, (5, 10), (5, 12))
+    civ.execute("W.walls = 100")
+    clicks(civ, 2)
+    civ.eval("Run")(10)
+    assert not civ.eval("W.war") and "공성추 필요" in civ.eval("LABEL.StatusLabel")
+    civ.execute("AddUnit(50, 'UNIT_BATTERING_RAM', 6, 11)")
+    civ.eval("Run")(15)
+    assert civ.eval("W.war") and orders(civ, "escort") and orders(civ, "attack")
+    assert report.summarise(events(civ))["errors"] == []
+
+
+def test_builds_a_ram_against_walls(civ):
+    army(civ)
+    civ.execute("W.walls = 100")
+    clicks(civ, 2)
+    civ.eval("Run")(8)
+    assert [e["item"] for e in events(civ) if e["ev"] == "production"] == ["UNIT_BATTERING_RAM"]
+
+
+def test_explorers_spread_out(civ):
+    civ.execute("for i = 20, 23 do AddUnit(i, 'UNIT_WARRIOR', 6, 6) end")
+    clicks(civ, 2)
+    civ.eval("Run")(4)
+    goals = {e["to"] for e in orders(civ, "explore") if e["turn"] == 1}
+    assert len(goals) >= 4
+
+
+@pytest.mark.parametrize("enemy, item", [((10, 15), "UNIT_WARRIOR"), ((11, 19), "UNIT_SETTLER")])
+def test_far_enemy_means_more_cities(civ, enemy, item):
+    civ.execute(f"AddEnemy{enemy}; W.turn = 12")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    assert next(e for e in events(civ) if e["ev"] == "production")["item"] == item
+
+
 def test_waits_for_movement_at_turn_start(civ):
     army(civ, 3)
     civ.execute("W.lag = 0.3")
