@@ -4,7 +4,7 @@
 -- It only reads what the player can see.
 -- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
 
-local VERSION = 14
+local VERSION = 15
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -26,7 +26,7 @@ local RALLY_DISTANCE = 4           -- rally point's distance from the enemy capi
 local RALLY_RADIUS = 2             -- units wait this close to the rally point
 local MIN_FIGHTER = 20             -- weaker units (scouts, slingers) scout instead of fighting
 local MAX_ARMY = 12
-local HURT = 60                    -- damage (of 100) at which a unit rests instead of advancing
+local HURT = 50                    -- damage (of 100) at which a unit rests instead of advancing
 -- What each option is worth to a unit, in points of damage.
 local WEIGHT = {
 	dealt = 1, taken = 1,          -- per point in the game's combat preview
@@ -63,12 +63,24 @@ local STAGE_UNITS = 4              -- wait just outside the city for this many, 
 local STAGE_TURNS = 2              -- or until nobody new has arrived for this long
 local REFIT = 40                   -- damage above which a unit heals at the rally point before the next attack
 local RAM_NEAR = 6                 -- a ram further from the city than this does not count
+local KEEP_HP = 30                 -- no attack that leaves a unit with less: the enemy finishes it off on their turn
+local FINISH = 0.7                 -- unless the city is this close to falling
+local MIN_RANGED = 25              -- ranged strength from which a unit counts as part of the army (archers)
+local RANGED_SHARE = 0.34          -- of the army: they hit from behind, where there is more room, and take no damage back
+local GUARDS = 2                   -- units sent against each enemy near our cities
+local MAX_CITIES = 6               -- with a full army, settle up to this many
+local LOYALTY_RANGE = 9            -- foreign cities press on the loyalty of ours up to this distance
+local BUILDER_TURN = 30             -- from here on, or once the army is big enough, spare gold buys a builder
+local CITIES_PER_BUILDER = 2
+local NO_BUILD_TURNS = 15          -- how long to leave a plot alone where the game offered no improvement
+-- What improving a plot is worth: iron and horses make better units possible.
+local PLOT_VALUE = { strategic = 30, resource = 15, hills = 8, flat = 5 }
 local MIN_CITY_DISTANCE = 4
 local SETTLE_SEARCH_RADIUS = 7
 
-local TECH_PRIORITY = { "TECH_MINING", "TECH_MASONRY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING" }
+local TECH_PRIORITY = { "TECH_MINING", "TECH_MASONRY", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING" }
 -- Civs with cavalry of their own: chariots (strength 28, no resource needed) come first.
-local RIDER_TECH_PRIORITY = { "TECH_MINING", "TECH_THE_WHEEL", "TECH_MASONRY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING" }
+local RIDER_TECH_PRIORITY = { "TECH_MINING", "TECH_THE_WHEEL", "TECH_MASONRY", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING" }
 -- Straight to Political Philosophy: Oligarchy gives melee and anti-cavalry units +4 strength.
 local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_FOREIGN_TRADE", "CIVIC_STATE_WORKFORCE",
 	"CIVIC_EARLY_EMPIRE", "CIVIC_POLITICAL_PHILOSOPHY", "CIVIC_MILITARY_TRADITION" }
@@ -86,7 +98,7 @@ local TEXT = {
 	tick = "모드", advise = "추천", found_city = "도시 건설", research = "연구", civic = "제도",
 	production = "생산", policy = "정책", move = "이동", end_turn = "턴 종료",
 	war = "전쟁", attack = "공격", advance = "전진", muster = "집결", retreat = "후퇴", pillage = "약탈", forage = "약탈하러 이동",
-	explore = "탐험", make_room = "자리 비우기", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
+	explore = "탐험", make_room = "자리 비우기", improve = "시설 건설", build_move = "건설하러 이동", capture = "민간 유닛 포획", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
 }
 
 local OFF, ADVISE, AUTO = "OFF", "ADVISE", "AUTO"
@@ -123,6 +135,7 @@ local m_found, m_foundAt = nil, nil   -- FindTarget's answer, and the m_clock it
 local m_resting = {}               -- unitID -> has nowhere to explore until somebody moves
 local m_storm, m_stagedAt, m_staged = false, nil, 0   -- going in together; turn of the last arrival outside; how many
 local m_rider = nil                -- does this civ have a cavalry unit of its own?
+local m_noBuild = {}               -- "x,y" -> turn until which builders leave it alone
 local m_exploring = {}             -- unitID -> { x, y } it is exploring towards
 local m_refused = {}               -- city-states the game would not let us declare war on
 local m_outlook = nil              -- what taking the enemy capital needs, for the screen
@@ -601,7 +614,11 @@ end
 -- The army heals there, and the next march starts from there.
 function FindStep(goal)
 	local outlook = goal and CityOutlook(goal)
-	local hard = outlook and ((outlook.walls > 0 and CountRams(Players[Me()]) == 0) or outlook.needed >= LONG_SIEGE)
+	local walled = outlook and outlook.walls > 0 and CountRams(Players[Me()]) == 0
+	-- Once the attack on the enemy capital is under way, more defenders are no reason to leave.
+	if m_assault and goal and m_target == goal.x .. "," .. goal.y and not walled then return nil end
+	local atWar = goal and AtWarWith(goal.player)
+	local hard = outlook and (walled or outlook.needed >= LONG_SIEGE)
 	if not m_assault and not hard and not IsFar(goal) then return nil end
 	local best
 	for _, p in ipairs(PlayerManager.GetAlive()) do
@@ -621,7 +638,7 @@ function FindStep(goal)
 					if m_target == x .. "," .. y then
 						-- Finish what we started, unless it proves too strong before the war has begun.
 						if easy or (AtWarWith(id) and (o.walls <= 0 or CountRams(Players[Me()]) > 0)) then return t end
-					elseif easy and (hard or IsFar(goal)) then
+					elseif easy and (hard or IsFar(goal)) and (not atWar or AtWarWith(id)) then
 						local rest = goal and Map.GetPlotDistance(x, y, goal.x, goal.y)
 						local onWay = goal and rest < goal.distance and t.distance + rest <= goal.distance + STEP_DETOUR
 						local near = t.distance <= MINOR_DISTANCE
@@ -700,7 +717,7 @@ function CityOutlook(target)
 end
 
 ------------------------------------------------------------------ production
-function WantsSettler(player)
+function WantsSettler(player, limit)
 	-- A city-state in our sights is the better extra city: army first.
 	local target = FindTarget()
 	if target and target.minor then
@@ -719,12 +736,39 @@ function WantsSettler(player)
 	for _, city in player:GetCities():Members() do
 		if settler and city:GetBuildQueue():GetCurrentProductionTypeHash() == settler.Hash then n = n + 1 end
 	end
+	if limit then return n < limit end
 	return n < ((IsFar(FindGoal()) or Turn() >= RUSH_UNTIL_TURN) and LATE_CITIES or RUSH_CITIES)
 end
 
 function IsArmy(unit)
 	local info = UnitInfo(unit)
-	return info and (info.Combat or 0) >= MIN_FIGHTER and info.FormationClass == "FORMATION_CLASS_LAND_COMBAT"
+	return info and ((info.Combat or 0) >= MIN_FIGHTER or (info.RangedCombat or 0) >= MIN_RANGED)
+		and info.FormationClass == "FORMATION_CLASS_LAND_COMBAT"
+end
+
+function IsRanged(unit) return (UnitInfo(unit).RangedCombat or 0) >= MIN_RANGED end
+
+-- Archers once there are enough soldiers in front of them.
+function WantsRanged(player)
+	local army, ranged = 0, 0
+	for _, unit in player:GetUnits():Members() do
+		if IsArmy(unit) then
+			army = army + 1
+			if IsRanged(unit) then ranged = ranged + 1 end
+		end
+	end
+	return FindTarget() ~= nil and army - ranged >= RAM_PARTY and ranged < RANGED_SHARE * army
+end
+
+function BestRanged(can)
+	local best, bestWorth
+	for row in GameInfo.Units() do
+		if row.FormationClass == "FORMATION_CLASS_LAND_COMBAT" and not row.MustPurchase and (row.RangedCombat or 0) >= MIN_RANGED then
+			local worth = math.exp(2 * row.RangedCombat / 25) / math.max(row.Cost or 1, 1)
+			if (not best or worth > bestWorth) and can(row) then best, bestWorth = row, worth end
+		end
+	end
+	return best
 end
 
 function CountArmy(player)
@@ -778,12 +822,13 @@ function BestMilitary(can)
 	local best
 	local target, party = FindTarget(), 0
 	for _, unit in Players[Me()]:GetUnits():Members() do
-		if IsArmy(unit) and UsesRam(UnitInfo(unit)) then party = party + 1 end
+		if IsArmy(unit) and not IsRanged(unit) and UsesRam(UnitInfo(unit)) then party = party + 1 end
 	end
 	local outlook = target and CityOutlook(target)
 	local foot = outlook and (outlook.walls > 0 or (party < RAM_PARTY and ExpectsWalls(target)))
 	for row in GameInfo.Units() do
 		if row.FormationClass == "FORMATION_CLASS_LAND_COMBAT" and not row.MustPurchase and (not foot or UsesRam(row))
+			and (row.RangedCombat or 0) == 0 and (row.Bombard or 0) == 0
 			and (row.Combat or 0) >= MIN_FIGHTER and (not best or Worth(row) > Worth(best)) and can(row) then
 			best = row
 		end
@@ -797,7 +842,11 @@ function PlanPurchase(player)
 	local settle = not target and WantsSettler(player)
 	local outlook = target and CityOutlook(target)
 	local ram = WantsRam(player) and GameInfo.Units["UNIT_BATTERING_RAM"]
-	if not settle and not ram and CountArmy(player) >= math.max(MAX_ARMY, outlook and outlook.needed + WAVE_UNITS or 0) then return nil end
+	local archer = WantsRanged(player)
+	local full = CountArmy(player) >= math.max(MAX_ARMY, outlook and outlook.needed + WAVE_UNITS or 0)
+	local builder = not settle and not ram and (Turn() >= BUILDER_TURN or CountArmy(player) >= (outlook and outlook.needed or MAX_ARMY))
+		and WantsBuilder(player) and GameInfo.Units["UNIT_BUILDER"]
+	if not settle and not ram and not archer and not builder and full then return nil end
 	for _, city in player:GetCities():Members() do
 		local p = {}
 		local function can(row)
@@ -810,7 +859,7 @@ function PlanPurchase(player)
 		if not settle then
 			local queue = city:GetBuildQueue()
 			local function known(r) return queue:CanProduce(r.Hash, false, true) end
-			row = ram and known(ram) and ram or BestMilitary(known)
+			row = ram and known(ram) and ram or builder and known(builder) and builder or (archer and BestRanged(known)) or (not full and BestMilitary(known)) or nil
 		end
 		if row and can(row) then   -- save up rather than buy something weaker
 			p[CityCommandTypes.PARAM_UNIT_TYPE] = row.Hash
@@ -850,6 +899,11 @@ function PlanProduction(player, queue)
 	-- Only so many fit around a city; more would block the way for the wounded.
 	local idle = CountArmy(player) >= (target and math.max(MAX_ARMY, (outlook and outlook.needed or 0) + 2 * WAVE_UNITS) or EXPLORERS)
 	if best and (idle or Turn() >= RUSH_UNTIL_TURN) and can(monument) then return monument, "building" end
+	local builder = GameInfo.Units["UNIT_BUILDER"]
+	if (idle or Turn() >= BUILDER_TURN) and WantsBuilder(player) and can(builder) then return builder, "unit" end
+	if idle and target and WantsSettler(player, MAX_CITIES) and can(settler) then return settler, "unit" end
+	local archer = WantsRanged(player) and BestRanged(can)
+	if archer then return archer, "unit" end
 	if best then return best, "unit" end
 	if can(monument) then return monument, "building" end
 end
@@ -902,6 +956,24 @@ function KnownCityPlots()
 	return out
 end
 
+-- A city closer to a foreign one than to ours breaks away within 25 turns.
+function StaysLoyal(x, y)
+	local own, foreign = nil, 1e9
+	for _, city in Players[Me()]:GetCities():Members() do
+		own = math.min(own or 1e9, Map.GetPlotDistance(city:GetX(), city:GetY(), x, y))
+	end
+	for _, p in ipairs(PlayerManager.GetAlive()) do
+		if p:GetID() ~= Me() and p:IsMajor() then
+			for _, city in p:GetCities():Members() do
+				if PlayersVisibility[Me()]:IsRevealed(city:GetX(), city:GetY()) then
+					foreign = math.min(foreign, Map.GetPlotDistance(city:GetX(), city:GetY(), x, y))
+				end
+			end
+		end
+	end
+	return own == nil or foreign > LOYALTY_RANGE or own < foreign
+end
+
 function FindCitySite(unit)
 	local ux, uy = unit:GetX(), unit:GetY()
 	local vis, cities = PlayersVisibility[Me()], KnownCityPlots()
@@ -917,7 +989,7 @@ function FindCitySite(unit)
 			for _, c in ipairs(cities) do
 				if Map.GetPlotDistance(c[1], c[2], x, y) < MIN_CITY_DISTANCE then free = false; break end
 			end
-			if free then
+			if free and StaysLoyal(x, y) then
 				local score = (plot:IsFreshWater() and 3 or 0) - d
 				if not best or score > bestScore then best, bestScore = plot, score end
 			end
@@ -1118,7 +1190,10 @@ function Preview(unit, x, y, ranged)
 	local a, d = r and r[CombatResultParameters.ATTACKER], r and r[CombatResultParameters.DEFENDER]
 	if not a or not d or not a[CombatResultParameters.DAMAGE_TO] or not d[CombatResultParameters.DAMAGE_TO] then return nil end
 	return {
-		taken = a[CombatResultParameters.DAMAGE_TO], dealt = d[CombatResultParameters.DAMAGE_TO],
+		taken = a[CombatResultParameters.DAMAGE_TO],
+		-- Damage to walls is listed apart from damage to the city behind them.
+		dealt = d[CombatResultParameters.DAMAGE_TO] + (d[CombatResultParameters.DEFENSE_DAMAGE_TO] or 0),
+		left = a[CombatResultParameters.MAX_HIT_POINTS] - a[CombatResultParameters.FINAL_DAMAGE_TO],
 		-- Real damage varies around the preview, so leave a margin.
 		dies = a[CombatResultParameters.FINAL_DAMAGE_TO] + 0.2 * a[CombatResultParameters.DAMAGE_TO] >= a[CombatResultParameters.MAX_HIT_POINTS],
 		hurt = d[CombatResultParameters.FINAL_DAMAGE_TO], health = d[CombatResultParameters.MAX_HIT_POINTS],
@@ -1157,6 +1232,10 @@ function PlanAttack(unit)
 		-- Never throw a unit away, except for the blow that takes the city.
 		local capital = t.city and goal and t.x == goal.x and t.y == goal.y
 		if see and t.city and see.dealt < MIN_CITY_DAMAGE and not see.kills then see = nil end
+		if see and see.taken > 0 and see.left < KEEP_HP and not see.kills
+			and not (t.city and see.hurt >= FINISH * see.health) then see = nil end
+		if see and ranged and not CanOrder(unit, UnitOperationTypes.RANGE_ATTACK,
+			{ [UnitOperationTypes.PARAM_X] = t.x, [UnitOperationTypes.PARAM_Y] = t.y }) then see = nil end   -- no line of sight
 		if see and (see.kills or not hurt) and (not see.dies or (t.city and see.kills)) then
 			local score = WEIGHT.dealt * see.dealt - WEIGHT.taken * see.taken
 				+ (see.kills and WEIGHT.kill or 0) + (capital and WEIGHT.city or 0)
@@ -1206,6 +1285,10 @@ function PlanAction(unit)
 	local attack = PlanAttack(unit)
 	local pillage = Try("plan_pillage", function() return PlanPillage(unit) end)
 	if pillage and (not attack or pillage.score > attack.score) then return pillage end
+	if not attack or (not attack.city and not attack.see.kills) then
+		local capture = Try("plan_capture", function() return PlanCapture(unit) end)
+		if capture then return capture end
+	end
 	return attack
 end
 
@@ -1478,6 +1561,18 @@ function PlanForage(unit)
 	if best then return PlanMove(unit, "forage", best:GetX(), best:GetY()) end
 end
 
+-- How many of our healthy units are nearer to (x, y) than this one.
+function CloserGuards(unit, x, y, d)
+	local n = 0
+	for _, u in Players[Me()]:GetUnits():Members() do
+		if IsArmy(u) and u:GetDamage() < REFIT and not (m_assault and m_committed[u:GetID()]) then
+			local other = Map.GetPlotDistance(u:GetX(), u:GetY(), x, y)
+			if other < d or (other == d and u:GetID() < unit:GetID()) then n = n + 1 end
+		end
+	end
+	return n
+end
+
 -- The enemy unit nearest to this one that stands close to one of our cities.
 function FindThreat(unit)
 	local vis, best, bestDistance = PlayersVisibility[Me()], nil, DEFEND_DISTANCE + 1
@@ -1486,7 +1581,7 @@ function FindThreat(unit)
 			for _, enemy in p:GetUnits():Members() do
 				local x, y = enemy:GetX(), enemy:GetY()
 				local d = Map.GetPlotDistance(unit:GetX(), unit:GetY(), x, y)
-				if d < bestDistance and vis:IsVisible(x, y) and (UnitInfo(enemy).Combat or 0) > 0 then
+				if d < bestDistance and vis:IsVisible(x, y) and (UnitInfo(enemy).Combat or 0) > 0 and CloserGuards(unit, x, y, d) < GUARDS then
 					for _, city in Players[Me()]:GetCities():Members() do
 						if Map.GetPlotDistance(city:GetX(), city:GetY(), x, y) <= THREAT_DISTANCE then
 							best, bestDistance = { x = x, y = y }, d
@@ -1501,7 +1596,7 @@ function FindThreat(unit)
 end
 
 function Destination(unit)
-	if unit:GetDamage() < TIRED and not (m_assault and m_committed[unit:GetID()]) then
+	if unit:GetDamage() < REFIT and not (m_assault and m_committed[unit:GetID()]) then
 		local threat = Try("threat", function() return FindThreat(unit) end)
 		if threat then return threat, "defend" end
 	end
@@ -1536,7 +1631,8 @@ function PlanCampaign(unit)
 	end
 	if name == "defend" then return PlanStep(unit, name, spot.x, spot.y, spot) end
 	if name == "advance" then
-		if Distance(unit, spot) <= 1 then return nil end
+		if Distance(unit, spot) <= (IsRanged(unit) and UnitInfo(unit).Range or 1) then return nil end
+		if IsRanged(unit) then return PlanStep(unit, name, spot.x, spot.y, spot, UnitInfo(unit).Range) end
 		if not m_storm then
 			local stage = StageDistance(CityOutlook(FindTarget()))
 			if Distance(unit, spot) <= stage then return nil end
@@ -1607,7 +1703,8 @@ function MarchOrder(player)
 		if IsArmy(unit) then
 			local spot = Destination(unit)
 			local at = Map.GetPlot(unit:GetX(), unit:GetY()):GetIndex()
-			list[#list + 1] = { unit = unit, d = spot and Field(spot.x, spot.y)[at] or 1e9 }
+			-- The wounded leave first: their plot is what the others are waiting for.
+			list[#list + 1] = { unit = unit, d = unit:GetDamage() >= HURT and -1 or spot and Field(spot.x, spot.y)[at] or 1e9 }
 		end
 	end
 	table.sort(list, function(a, b)
@@ -1657,15 +1754,147 @@ end
 
 ------------------------------------------------------------------ unit orders
 -- Decide one order without giving it: { name, op, params }, or nil.
+function IsBuilder(unit)
+	local info = UnitInfo(unit)
+	return (info.BuildCharges or 0) > 0 and (info.Combat or 0) == 0
+end
+
+-- A visible enemy unit that could catch a builder there?
+function InDanger(x, y)
+	for _, p in ipairs(PlayerManager.GetAlive()) do
+		if p:GetID() ~= Me() and AtWarWith(p:GetID()) then
+			for _, u in p:GetUnits():Members() do
+				if (UnitInfo(u).Combat or 0) > 0 and PlayersVisibility[Me()]:IsVisible(u:GetX(), u:GetY())
+					and Map.GetPlotDistance(x, y, u:GetX(), u:GetY()) <= THREAT_DISTANCE then return true end
+			end
+		end
+	end
+	return false
+end
+
+-- Worth of improving a plot of ours, nil if there is nothing to build.
+function PlotValue(plot)
+	local x, y = plot:GetX(), plot:GetY()
+	if plot:GetOwner() ~= Me() or plot:IsWater() or plot:IsImpassable() or plot:GetImprovementType() ~= -1
+		or plot:GetDistrictType() ~= -1 or (m_noBuild[x .. "," .. y] or 0) > Turn() then return nil end
+	local near = false
+	for _, city in Players[Me()]:GetCities():Members() do
+		if city:GetX() == x and city:GetY() == y then return nil end
+		if Map.GetPlotDistance(city:GetX(), city:GetY(), x, y) <= 3 then near = true end
+	end
+	if not near then return nil end
+	local resource = plot:GetResourceType() ~= -1 and GameInfo.Resources[plot:GetResourceType()]
+	-- Only what the player can see: iron is hidden until it is researched.
+	if resource and Try("resource_visible", function() return Players[Me()]:GetResources():IsResourceVisible(resource.Hash) end) then
+		return resource.ResourceClassType == "RESOURCECLASS_STRATEGIC" and PLOT_VALUE.strategic or PLOT_VALUE.resource
+	end
+	return plot:IsHills() and PLOT_VALUE.hills or PLOT_VALUE.flat
+end
+
+function PlanBuild(unit)
+	local x, y = unit:GetX(), unit:GetY()
+	local here = Map.GetPlot(x, y)
+	local p = { [UnitOperationTypes.PARAM_X] = x, [UnitOperationTypes.PARAM_Y] = y }
+	if PlotValue(here) then
+		local can, results = UnitManager.CanStartOperation(unit, UnitOperationTypes.BUILD_IMPROVEMENT, nil, p, true)
+		local list = can and results and results[UnitOperationResults.IMPROVEMENTS]
+		if list and #list > 0 then
+			local best = results[UnitOperationResults.BEST_IMPROVEMENT]
+			local row = GameInfo.Improvements[best and best ~= -1 and best or list[1]]
+			p[UnitOperationTypes.PARAM_IMPROVEMENT_TYPE] = row.Hash
+			return { name = "improve", op = UnitOperationTypes.BUILD_IMPROVEMENT, params = p, goal = row.ImprovementType }
+		end
+	end
+end
+
+function PlanBuilder(unit)
+	local x, y = unit:GetX(), unit:GetY()
+	local build = PlanBuild(unit)
+	local bestScore = build and PlotValue(Map.GetPlot(x, y))
+	-- Standing on the goal with nothing on offer (woods, missing technology): try elsewhere.
+	if not build and IsFresh(unit) then m_noBuild[x .. "," .. y] = Turn() + NO_BUILD_TURNS end
+	local field, mine = Field(x, y), OccupiedPlots()
+	local best
+	for index, steps in pairs(field) do
+		local plot = Map.GetPlotByIndex(index)
+		local value = steps > 0 and PlotValue(plot)
+		if value and not mine[plot:GetX() .. "," .. plot:GetY()] and not InDanger(plot:GetX(), plot:GetY()) then
+			local score = value - 2 * steps
+			if not bestScore or score > bestScore or (best and score == bestScore and index < best:GetIndex()) then best, bestScore = plot, score end
+		end
+	end
+	local step = best and PlanStep(unit, "build_move", best:GetX(), best:GetY())
+	if step or build then return step or build end
+	if best then return nil end    -- somebody is in the way: wait
+	local home = HomePlot()    -- nothing to do, or captured abroad: go where it is safe
+	if home and Distance(unit, { x = home:GetX(), y = home:GetY() }) > 1 then
+		return PlanStep(unit, "build_move", home:GetX(), home:GetY())
+	end
+end
+
+-- Buy or build one only if there is something for it to do.
+function WantsBuilder(player)
+	local cities, builders, work = 0, 0, false
+	local row = GameInfo.Units["UNIT_BUILDER"]
+	if not row then return false end
+	for _, city in player:GetCities():Members() do
+		cities = cities + 1
+		if city:GetBuildQueue():GetCurrentProductionTypeHash() == row.Hash then builders = builders + 1 end
+	end
+	for _, unit in player:GetUnits():Members() do if IsBuilder(unit) then builders = builders + 1 end end
+	if builders >= math.ceil(cities / CITIES_PER_BUILDER) then return false end
+	for i = 0, Map.GetPlotCount() - 1 do
+		local plot = Map.GetPlotByIndex(i)
+		if plot:GetOwner() == Me() and PlotValue(plot) then return true end
+	end
+	return false
+end
+
+-- Builders and settlers of an enemy change sides when a soldier walks onto them.
+function PlanCapture(unit)
+	if IsRanged(unit) or unit:GetDamage() >= HURT then return nil end
+	local reach, guarded = {}, {}
+	for _, id in pairs(UnitManager.GetReachableMovement(unit) or {}) do reach[id] = true end
+	local list = {}
+	for _, p in ipairs(PlayerManager.GetAlive()) do
+		if p:GetID() ~= Me() and AtWarWith(p:GetID()) then
+			for _, city in p:GetCities():Members() do guarded[city:GetX() .. "," .. city:GetY()] = true end
+			for _, u in p:GetUnits():Members() do
+				local x, y, info = u:GetX(), u:GetY(), UnitInfo(u)
+				if (info.Combat or 0) > 0 then guarded[x .. "," .. y] = true
+				elseif ((info.BuildCharges or 0) > 0 or info.FoundCity) and PlayersVisibility[Me()]:IsVisible(x, y)
+					and (reach[Map.GetPlot(x, y):GetIndex()] or Distance(unit, { x = x, y = y }) <= 1) then
+					list[#list + 1] = { x = x, y = y }
+				end
+			end
+		end
+	end
+	for _, at in ipairs(list) do
+		if not guarded[at.x .. "," .. at.y] and not m_badPlots[at.x .. "," .. at.y] then
+			local p = { [UnitOperationTypes.PARAM_X] = at.x, [UnitOperationTypes.PARAM_Y] = at.y,
+				[UnitOperationTypes.PARAM_MODIFIERS] = UnitOperationMoveModifiers.ATTACK }
+			if CanOrder(unit, UnitOperationTypes.MOVE_TO, p) then
+				return { name = "capture", op = UnitOperationTypes.MOVE_TO, params = p, x = at.x, y = at.y }
+			end
+		end
+	end
+end
+
 function PlanUnit(unit, tries)
 	local info = UnitInfo(unit)
 	if tries < MAX_ORDERS_PER_UNIT - 1 then
 		if info.FoundCity then
-			if CanOrder(unit, UnitOperationTypes.FOUND_CITY) then
+			if CanOrder(unit, UnitOperationTypes.FOUND_CITY) and StaysLoyal(unit:GetX(), unit:GetY()) then
 				return { name = "found_city", op = UnitOperationTypes.FOUND_CITY }
 			end
 			local site = FindCitySite(unit)
-			local plan = site and PlanMove(unit, "move", site:GetX(), site:GetY())
+			local home = HomePlot()
+			local plan
+			if site then plan = PlanMove(unit, "move", site:GetX(), site:GetY())
+			elseif home then plan = PlanStep(unit, "move", home:GetX(), home:GetY()) end   -- captured far away: bring it home
+			if plan then return plan end
+		elseif IsBuilder(unit) then
+			local plan = Try("plan_builder", function() return PlanBuilder(unit) end)
 			if plan then return plan end
 		elseif IsRam(unit) then
 			local plan = Try("plan_ram", function() return PlanRam(unit) end)

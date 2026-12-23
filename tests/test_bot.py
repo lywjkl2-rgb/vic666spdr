@@ -478,7 +478,7 @@ def test_ram_walks_alone_where_it_is_safe(civ):
     assert orders(civ, "escort")[0]["x"] == 1 and orders(civ, "attack")
 
 
-@pytest.mark.parametrize("turn, item", [(10, "UNIT_WARRIOR"), (28, "UNIT_BATTERING_RAM")])
+@pytest.mark.parametrize("turn, item", [(10, "UNIT_ARCHER"), (28, "UNIT_BATTERING_RAM")])
 def test_brings_a_ram_when_walls_are_due(civ, turn, item):
     army(civ, 5)
     civ.execute(f"W.turn = {turn}")
@@ -504,6 +504,108 @@ def test_cavalry_civ_goes_for_chariots(civ, cavalry, second):
     clicks(civ, 2)
     civ.eval("Run")(3)
     assert next(e for e in events(civ) if e["ev"] == "research")["item"] == second
+
+
+def test_hits_walls_when_only_they_take_damage(civ):
+    # Babylon: ram in place, city at 53 of 200, and nobody attacked: wall damage was not counted.
+    army(civ, 8)
+    place(civ, *AT_RALLY, (5, 10), (5, 12))
+    civ.execute("W.war, W.walls, W.wallHit = true, 50, 25; AddUnit(50, 'UNIT_BATTERING_RAM', 6, 11)")
+    clicks(civ, 2)
+    civ.eval("Run")(40)
+    assert any(e["city"] for e in orders(civ, "attack"))
+
+
+def test_keeps_attacking_when_more_defenders_show_up(civ):
+    # Greece: left the enemy capital for a city-state in the middle of the attack.
+    army(civ, 9)
+    place(civ, *AT_RALLY)
+    civ.execute("AddCityState(6, 15); W.turn = 8; W.lossy = true")
+    clicks(civ, 2)
+    civ.eval("Run")(6)
+    assert civ.eval("W.war")
+    civ.execute("for i = 0, 5 do AddEnemyUnit(11, 15 + i % 3) end")
+    civ.eval("Run")(4)
+    assert [e["at"] for e in events(civ) if e["ev"] == "target"] == ["10,15"] and not civ.eval("W.war2")
+
+
+def test_weak_unit_does_not_attack(civ):
+    army(civ, 6)
+    place(civ, *AT_RALLY)
+    civ.execute("W.war = true; for i = 2, 7 do UNITS[i].damage = 55 end; AddEnemyUnit(7, 12)")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    assert orders(civ, "attack") == []
+
+
+def test_captured_settler_does_not_found_next_to_the_enemy(civ):
+    # Greece: Ephesus, three plots from Amsterdam, broke away.
+    civ.execute("AddEnemy(10, 15)")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    civ.execute("AddUnit(3, 'UNIT_SETTLER', 9, 11)")
+    civ.eval("Run")(1.5)
+    assert [e["x"] for e in orders(civ, "found_city")] != [9] and not any(
+        (e["x"], e["y"]) == (9, 11) for e in orders(civ, "found_city"))
+
+
+def test_archers_stay_two_plots_away(civ):
+    army(civ, 8)
+    place(civ, *AT_RALLY, (5, 10), (5, 12))
+    civ.execute("W.war = true; AddUnit(60, 'UNIT_ARCHER', 7, 12); W.cityHP = 1000")
+    clicks(civ, 2)
+    civ.eval("Run")(15)
+    shots = [e for e in orders(civ, "attack") if e["id"] == 60]
+    assert shots and all((e["x"], e["y"]) not in RING for e in shots)
+
+
+def test_trains_archers_behind_enough_soldiers(civ):
+    army(civ, 5)
+    clicks(civ, 2)
+    civ.eval("Run")(8)
+    assert next(e for e in events(civ) if e["ev"] == "production")["item"] == "UNIT_ARCHER"
+
+
+def owned_land(civ):
+    civ.execute("for x = 4, 8 do for y = 4, 8 do OWNED[x .. ',' .. y] = 0 end end")
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_builder_goes_for_iron_first(civ, hidden):
+    owned_land(civ)
+    civ.execute(f"IRON = '7,5'; W.hidden = {str(hidden).lower()}")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    civ.execute("AddUnit(30, 'UNIT_BUILDER', CITIES[1]:GetX(), CITIES[1]:GetY())")
+    civ.eval("Run")(8)
+    first = orders(civ, "improve")[0]
+    assert ((first["x"], first["y"]) == (7, 5)) != hidden
+    assert report.summarise(events(civ))["errors"] == []
+
+
+def test_soldier_captures_a_builder(civ):
+    army(civ, 2)
+    civ.execute("W.war = true; AddEnemyUnit(4, 3, 'UNIT_BUILDER')")
+    clicks(civ, 2)
+    civ.eval("Run")(2)
+    assert [e["to"] for e in orders(civ, "capture")][:1] == ["4,3"]
+
+
+def test_spare_gold_buys_a_builder(civ):
+    army(civ, 9)
+    owned_land(civ)
+    civ.execute("IRON = '7,5'; W.turn = 30; AddUnit(50, 'UNIT_BATTERING_RAM', 5, 4)")
+    clicks(civ, 2)
+    civ.eval("Run")(8)
+    made = [e["item"] for e in events(civ) if e["ev"] == "production"]
+    assert made == ["UNIT_BUILDER"]
+    civ.execute("CITIES[1].prod = GameInfo.Units.UNIT_WARRIOR.Hash; W.canBuy = true")
+    civ.eval("Run")(6)
+    items = [e["item"] for e in events(civ) if e["ev"] == "purchase"]
+    assert items == ["UNIT_BUILDER"]
+
+
+RING = {(11, 15), (9, 15), (10, 16), (10, 14), (11, 16), (9, 14)}
 
 
 def test_explorers_spread_out(civ):

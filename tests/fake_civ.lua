@@ -18,7 +18,11 @@ GameInfo = {
 		{ UnitType = "UNIT_WARRIOR", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 20, Cost = 40 },
 		{ UnitType = "UNIT_SCOUT", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 10, Cost = 30 },
 		{ UnitType = "UNIT_SPEARMAN", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 25, Cost = 65 },
-		{ UnitType = "UNIT_BATTERING_RAM", FormationClass = "FORMATION_CLASS_SUPPORT", Combat = 0, Cost = 65 } }, "UnitType"),
+		{ UnitType = "UNIT_BATTERING_RAM", FormationClass = "FORMATION_CLASS_SUPPORT", Combat = 0, Cost = 65 },
+		{ UnitType = "UNIT_BUILDER", FormationClass = "FORMATION_CLASS_CIVILIAN", Combat = 0, BuildCharges = 3, Cost = 50 },
+		{ UnitType = "UNIT_ARCHER", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 15, RangedCombat = 25, Range = 2, Cost = 60,
+			PromotionClass = "PROMOTION_CLASS_RANGED" } }, "UnitType"),
+	Resources = rows({ { R = "RESOURCE_IRON", ResourceClassType = "RESOURCECLASS_STRATEGIC" } }, "R"),
 	CivilizationTraits = rows({ { CivilizationType = "CIVILIZATION_ROME", TraitType = "TRAIT_ROME" } }, "CivilizationType"),
 	LeaderTraits = rows({ { LeaderType = "LEADER_TRAJAN", TraitType = "TRAIT_TRAJAN" } }, "LeaderType"),
 	UnitOperations = rows({ { T = "UNITOPERATION_PILLAGE" }, { T = "UNITOPERATION_SKIP_TURN" } }, "T"),
@@ -44,11 +48,12 @@ POPUPS_CLOSED = 0
 LuaEvents = { SpeedrunBot_ClosePopups = function() POPUPS_CLOSED = POPUPS_CLOSED + 1 end }
 UnitOperationMoveModifiers = { ATTACK = 16, MOVE_IGNORE_UNEXPLORED_DESTINATION = 64 }
 CombatTypes = { RANGED = 1 }
-CombatResultParameters = { ATTACKER = 1, DEFENDER = 2, DAMAGE_TO = 3, FINAL_DAMAGE_TO = 4, MAX_HIT_POINTS = 5, ID = 6 }
+CombatResultParameters = { ATTACKER = 1, DEFENDER = 2, DAMAGE_TO = 3, FINAL_DAMAGE_TO = 4, MAX_HIT_POINTS = 5, ID = 6, DEFENSE_DAMAGE_TO = 7 }
 UnitCommandTypes = { PROMOTE = "promote", UPGRADE = "upgrade", PARAM_PROMOTION_TYPE = 1 }
+UnitOperationResults = { IMPROVEMENTS = 1, BEST_IMPROVEMENT = 2 }
 UnitCommandResults = { PROMOTIONS = 1 }
 MilitaryFormationTypes = { STANDARD_MILITARY_FORMATION = 0 }
-UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", PARAM_MODIFIERS = "mod", PARAM_FLAGS = "flags", RANGE_ATTACK = "range", FOUND_CITY = "found", MOVE_TO = "move", FORTIFY = "fortify", SKIP_TURN = "skip" }
+UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", PARAM_MODIFIERS = "mod", PARAM_FLAGS = "flags", RANGE_ATTACK = "range", BUILD_IMPROVEMENT = "improve", PARAM_IMPROVEMENT_TYPE = "imp", FOUND_CITY = "found", MOVE_TO = "move", FORTIFY = "fortify", SKIP_TURN = "skip" }
 EndTurnBlockingTypes = { NO_ENDTURN_BLOCKING = 0, ENDTURN_BLOCKING_PANTHEON = 9, ENDTURN_BLOCKING_UNITS = 11, ENDTURN_BLOCKING_GOVERNOR_IDLE = 10, ENDTURN_BLOCKING_CONSIDER_RAZE_CITY = 12 }
 ActionTypes = { ACTION_ENDTURN = "end" }
 Mouse = { eLClick = 1, eRClick = 2 }
@@ -103,6 +108,7 @@ function P:GetID() return 0 end
 function P:GetTeam() return 0 end
 function P:GetCities() return members(CITIES) end
 function P:GetUnits() return members(UNITS) end
+function P:GetResources() return { IsResourceVisible = function() return not W.hidden end } end
 function P:GetTreasury() return { GetGoldBalance = function() return 10 end } end
 function P:GetTechs()
 	if W.breakResearch then error("no such API") end
@@ -129,9 +135,9 @@ Players = { [0] = P }
 ALIVE = { P }
 PlayerManager = { GetAlive = function() return ALIVE end }
 ENEMY_CITIES, ENEMY_UNITS = {}, {}
-function AddEnemyUnit(x, y)
+function AddEnemyUnit(x, y, kind)
 	ENEMY_UNITS[#ENEMY_UNITS + 1] = { GetX = function() return x end, GetY = function() return y end,
-		GetUnitType = function() return "UNIT_WARRIOR" end, GetID = function() return 900 end }
+		GetUnitType = function() return kind or "UNIT_WARRIOR" end, GetID = function() return 900 end }
 end
 function AddEnemy(x, y)
 	local c = {}
@@ -174,7 +180,7 @@ local function declare()
 end
 DiplomacyManager = { RequestSession = function() REQUESTS[#REQUESTS + 1] = "session"; declare() end }
 CombatManager = { SimulateAttackInto = function(u)
-	return { { [3] = 20, [4] = W.lossy and 100 or u.damage + 20, [5] = 100 }, { [3] = 30, [4] = 130 - W.cityHP, [5] = 100 } } end }
+	return { { [3] = 20, [4] = W.lossy and 100 or u.damage + 20, [5] = 100 }, { [3] = W.wallHit and 0 or 30, [4] = 130 - W.cityHP, [5] = 100, [7] = W.wallHit } } end }
 PlayersVisibility = { [0] = { IsRevealed = function(_, x) return x < 12 end, IsVisible = function() return true end } }
 PlayerConfigurations = { [0] = { GetCivilizationTypeName = function() return "CIVILIZATION_ROME" end,
 	GetLeaderTypeName = function() return "LEADER_TRAJAN" end, GetHandicapTypeID = function() return 7 end },
@@ -190,6 +196,7 @@ Map = { GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlo
 	local key = x .. "," .. y
 	return { GetX = function() return x end, GetY = function() return y end, IsWater = function() return false end,
 		GetIndex = function() return i end, GetMovementCost = function() return 1 end,
+		GetDistrictType = function() return -1 end, GetResourceType = function() return IRON == key and 0 or -1 end, IsHills = function() return false end,
 		GetImprovementType = function() return FARMS[key] or -1 end, IsImprovementPillaged = function() return false end,
 		IsImpassable = function() return WALLS[key] or false end, GetOwner = function() return OWNED[key] or FARMS[key] and 1 or -1 end,
 		IsFreshWater = function() return false end } end }
@@ -221,16 +228,18 @@ UnitManager = {
 		local out = {}
 		if W.rough and u.moves < 2 then return out end   -- hills and woods all around
 		for dir = 0, 5 do local p = Map.GetAdjacentPlot(u.x, u.y, dir)
-			if p and not p.IsImpassable() and not (OWNED[p.GetX() .. "," .. p.GetY()] and not W.war) then out[#out + 1] = p.GetIndex() end end
+			if p and not p.IsImpassable() and not (OWNED[p.GetX() .. "," .. p.GetY()] == 1 and not W.war) then out[#out + 1] = p.GetIndex() end end
 		return out end,
 	CanStartCommand = function(u, op) if op == "upgrade" then return u.old or false end return u.promo, { { 77 } } end,
 	RequestCommand = function(u, op, p) REQUESTS[#REQUESTS + 1] = op; if op == "upgrade" then u.old = false return end u.promo = false; u.got = p[1] end,
 	CanStartOperation = function(u, op)
 		if W.frozen then return false end
+		if op == "improve" then return true, { { 0 }, 0 } end
 		if op ~= "found" then return true end
 		for _, c in ipairs(CITIES) do if dist(c:GetX(), c:GetY(), u.x, u.y) < 4 then return false end end
 		return true end,
 	RequestOperation = function(u, op, p) REQUESTS[#REQUESTS + 1] = op
+		if op == "improve" then FARMS[u.x .. "," .. u.y] = 1; u.ready, u.moves = false, 0 return end
 		if op == "found" then addCity(u.x, u.y); for i, v in ipairs(UNITS) do if v == u then table.remove(UNITS, i) break end end
 		elseif op == "move" and p.mod then
 			REQUESTS[#REQUESTS] = "attack"
