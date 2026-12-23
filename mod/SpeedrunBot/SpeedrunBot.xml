@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Context Name="SpeedrunBot">
+  <Container ID="BotRoot" Anchor="C,T" Offset="0,70" Size="560,200">
+    <GridButton ID="ToggleButton" Style="ButtonControl" Anchor="C,T" Size="200,32" String="BOT: OFF"/>
+    <Label ID="StatusLabel" Style="FontNormal14" Anchor="C,T" Offset="0,60" String="ready"/>
+    <Label ID="CapsLabel" Style="FontNormal14" Anchor="C,T" Offset="0,38" String=""/>
+  </Container>
+</Context>

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Mod id="7b1d9c52-3f0e-4c57-9a86-52d0f1c6e2a4" version="1">
+  <Properties>
+    <Name>Speedrun Bot</Name>
+    <Description>Recommends your next moves on screen. Left-click the BOT button to switch between ADVISE and AUTO, right-click to turn it off.</Description>
+    <Teaser>In-game move advisor</Teaser>
+    <Authors>vic666spdr</Authors>
+    <CompatibleVersions>1.2,2.0</CompatibleVersions>
+    <AffectsSavedGames>0</AffectsSavedGames>
+  </Properties>
+  <InGameActions>
+    <AddUserInterfaces id="SpeedrunBotUI">
+      <Properties>
+        <Context>InGame</Context>
+      </Properties>
+      <File>SpeedrunBot.xml</File>
+    </AddUserInterfaces>
+  </InGameActions>
+  <Files>
+    <File>SpeedrunBot.xml</File>
+    <File>SpeedrunBot.lua</File>
+  </Files>
+</Mod>
