@@ -2,7 +2,7 @@
 rem Installs the newest SpeedrunBot from GitHub and keeps a copy of the last Lua.log.
 rem Everything below the marker line is run by PowerShell.
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$t = [IO.File]::ReadAllText('%~f0'); Invoke-Expression $t.Substring($t.LastIndexOf('#PS#') + 4)"
-if errorlevel 1 (echo. & echo Update failed.) else (echo. & echo Update complete.)
+if errorlevel 1 (echo. & echo Not updated.) else (echo. & echo Update complete.)
 pause
 exit /b
 #PS#
@@ -11,7 +11,7 @@ $tmp = Join-Path $env:TEMP 'SpeedrunBotUpdate'
 try {
   if (Get-Process -Name 'CivilizationVI*' -ErrorAction SilentlyContinue) {
     Write-Host 'Civilization VI is running. Go to its main menu first (leave the current match).'
-    if ((Read-Host 'At the main menu now? Type y and press Enter') -ne 'y') { Write-Host 'Nothing was changed.'; exit 1 }
+    if ((Read-Host 'At the main menu now? Press Enter to update, or type n to cancel') -eq 'n') { Write-Host 'Cancelled. Nothing was changed.'; exit 1 }
     $running = $true
   }
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
