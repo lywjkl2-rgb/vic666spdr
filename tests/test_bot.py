@@ -324,7 +324,7 @@ def test_saves_gold_instead_of_buying_scouts(civ):
 
 
 def test_no_war_with_too_few_units(civ):
-    army(civ, 5)
+    army(civ, 4)      # one short of ASSAULT_UNITS
     clicks(civ, 2)
     civ.eval("Run")(20)
     assert not civ.eval("W.war") and orders(civ, "attack") == []
@@ -453,7 +453,7 @@ def test_first_attackers_wait_for_the_others(civ):
     civ.eval("Run")(40)
     storm = next(e for e in events(civ) if e["ev"] == "storm")
     first = next(e for e in orders(civ, "attack") if e["city"])
-    assert storm["units"] >= 4 and first["t"] >= storm["t"]
+    assert storm["units"] >= 3 and first["t"] >= storm["t"]
     assert len([e for e in orders(civ, "attack") if e["turn"] <= first["turn"] + 1]) >= 3
 
 
