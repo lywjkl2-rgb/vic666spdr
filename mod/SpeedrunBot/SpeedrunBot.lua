@@ -59,6 +59,7 @@ local m_claims = {}                -- unitID -> plot it is heading for, kept bet
 local m_moved = {}                 -- unitID -> already moved this turn
 local m_rally = nil                -- { x, y, tx, ty }: where the army gathers for that target
 local m_assault = false            -- true: everybody advances; false: gather at the rally point
+local m_forced = nil               -- forced end-turn requests this turn
 local m_warAsked = nil             -- player we declared war on
 local m_badPlots = {}              -- plots a unit failed to move to this turn
 local m_problem = nil              -- last failure, shown on screen
@@ -599,6 +600,7 @@ end
 local m_pendingMove = nil
 local BLOCK_TEXT = {
 	ENDTURN_BLOCKING_GIVE_INFLUENCE_TOKEN = "사절을 보내주세요",
+	ENDTURN_BLOCKING_UNITS = "유닛에 명령을 내려주세요 (스페이스바: 턴 넘기기)",
 	ENDTURN_BLOCKING_COMMEMORATION_AVAILABLE = "집중 전략을 골라주세요",
 }
 
@@ -965,6 +967,17 @@ local function DoEndTurn()
 		if block ~= m_lastBlock then Log("blocked", { by = block }) end
 		m_lastBlock = block
 		if Waiting() then return end   -- an order is still being retried
+		-- A unit that accepts no order (path blocked by somebody) must not hold up the game:
+		-- end the turn the way Shift+Enter does.
+		if block == "ENDTURN_BLOCKING_UNITS" and (m_forced or 0) < MAX_ATTEMPTS then
+			m_forced = (m_forced or 0) + 1
+			m_endTurnAt = m_clock
+			local unit = Players[Me()]:GetUnits():GetFirstReadyUnit()
+			Log("force_end_turn", { try = m_forced, id = unit and unit:GetID(), x = unit and unit:GetX(),
+				y = unit and unit:GetY(), moves = unit and unit:GetMovesRemaining() })
+			UI.RequestAction(ActionTypes.ACTION_ENDTURN, { REASON = "UserForced" })
+			return
+		end
 		SetStatus("T" .. Turn() .. "  직접 처리 필요: " .. (BLOCK_TEXT[block] or block))
 		return
 	end
@@ -1126,7 +1139,7 @@ local function OnTurnBegin()
 	m_endTurnAt, m_lastBlock = nil, nil
 	m_turnStart = m_clock
 	m_unitOrders, m_asked, m_badPlots, m_moved = {}, {}, {}, {}
-	m_pendingMove, m_problem = nil, nil
+	m_pendingMove, m_problem, m_forced = nil, nil, nil
 	Try("state", LogState)
 end
 
@@ -1163,7 +1176,7 @@ local function Subscribe(name, handler)
 end
 
 local function Initialize()
-	Log("loaded", { version = 6 })
+	Log("loaded", { version = 7 })
 	ContextPtr:SetHide(false)
 	ContextPtr:SetUpdate(OnUpdate)
 	Controls.ToggleButton:RegisterCallback(Mouse.eLClick, function()

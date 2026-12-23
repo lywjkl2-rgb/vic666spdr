@@ -304,6 +304,22 @@ def test_rush_spends_gold_on_units(civ):
     assert next(e for e in events(civ) if e["ev"] == "purchase")["item"] == "UNIT_WARRIOR"
 
 
+def test_unit_that_takes_no_orders_does_not_stop_the_game(civ):
+    civ.execute("W.frozen = true")
+    clicks(civ, 2)
+    civ.eval("Run")(30)
+    assert civ.eval("W.turn") > 3
+    assert any(e["ev"] == "force_end_turn" for e in events(civ))
+
+
+def test_asks_player_when_forcing_fails(civ):
+    civ.execute("W.frozen = true; W.noForce = true")
+    clicks(civ, 2)
+    civ.eval("Run")(40)
+    assert requests(civ).count("end") == 4
+    assert "유닛에 명령을" in civ.eval("LABEL.StatusLabel")
+
+
 def test_places_idle_governor(civ):
     civ.execute("W.idle = true; W.block = 10")
     clicks(civ, 2)

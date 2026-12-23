@@ -41,7 +41,7 @@ UnitCommandTypes = { PROMOTE = "promote", PARAM_PROMOTION_TYPE = 1 }
 UnitCommandResults = { PROMOTIONS = 1 }
 MilitaryFormationTypes = { STANDARD_MILITARY_FORMATION = 0 }
 UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", PARAM_MODIFIERS = "mod", RANGE_ATTACK = "range", FOUND_CITY = "found", MOVE_TO = "move", FORTIFY = "fortify", SKIP_TURN = "skip" }
-EndTurnBlockingTypes = { NO_ENDTURN_BLOCKING = 0, ENDTURN_BLOCKING_PANTHEON = 9, ENDTURN_BLOCKING_GOVERNOR_IDLE = 10 }
+EndTurnBlockingTypes = { NO_ENDTURN_BLOCKING = 0, ENDTURN_BLOCKING_PANTHEON = 9, ENDTURN_BLOCKING_UNITS = 11, ENDTURN_BLOCKING_GOVERNOR_IDLE = 10 }
 ActionTypes = { ACTION_ENDTURN = "end" }
 Mouse = { eLClick = 1, eRClick = 2 }
 local handlers = {}
@@ -141,7 +141,8 @@ UI = {
 	RequestPlayerOperation = function(_, op, p) REQUESTS[#REQUESTS + 1] = op
 		if op == "research" then W.tech = p[1] - 1001 elseif op == "war" then declare() elseif op == "assign" then if p[9] == 1 then W.idle, W.block = false, nil end elseif op == "governor" then if p[7] == 0 then W.titles = W.titles - 1 end elseif op == "pantheon" then W.pantheon = false else W.civic = p[2] - 1001 end end,
 	CanEndTurn = function() return true end,
-	RequestAction = function(a) REQUESTS[#REQUESTS + 1] = a
+	RequestAction = function(a, p) REQUESTS[#REQUESTS + 1] = a
+		if W.frozen and not (p and p.REASON == "UserForced" and not W.noForce) then return end
 		W.turn = W.turn + 1
 		for _, u in ipairs(UNITS) do u.ready = true; u.moves = 2 end
 		Fire("LocalPlayerTurnBegin") end,
@@ -154,6 +155,7 @@ UnitManager = {
 	CanStartCommand = function(u) return u.promo, { { 77 } } end,
 	RequestCommand = function(u, op, p) REQUESTS[#REQUESTS + 1] = op; u.promo = false; u.got = p[1] end,
 	CanStartOperation = function(u, op)
+		if W.frozen then return false end
 		if op ~= "found" then return true end
 		for _, c in ipairs(CITIES) do if dist(c:GetX(), c:GetY(), u.x, u.y) < 4 then return false end end
 		return true end,
@@ -168,7 +170,7 @@ UnitManager = {
 		elseif op == "move" then if not W.stuck then u.x, u.y = p.x, p.y; u.ready = u.id == 3 end
 		else u.ready = false end end,
 }
-NotificationManager = { GetFirstEndTurnBlocking = function() return W.block or 0 end }
+NotificationManager = { GetFirstEndTurnBlocking = function() return W.block or (W.frozen and 11) or 0 end }
 Controls = {}
 for _, n in ipairs({ "StatusLabel", "CapsLabel", "ToggleButton" }) do
 	Controls[n] = { SetText = function(_, s) LABEL[n] = s end, RegisterCallback = function(_, b, f) if b == 1 then Click = f else RightClick = f end end }
