@@ -4,7 +4,7 @@
 -- It only reads what the player can see.
 -- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
 
-local VERSION = 12
+local VERSION = 13
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -76,7 +76,7 @@ local TEXT = {
 	tick = "모드", advise = "추천", found_city = "도시 건설", research = "연구", civic = "제도",
 	production = "생산", policy = "정책", move = "이동", end_turn = "턴 종료",
 	war = "전쟁", attack = "공격", advance = "전진", muster = "집결", retreat = "후퇴", pillage = "약탈", forage = "약탈하러 이동",
-	explore = "탐험", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
+	explore = "탐험", make_room = "자리 비우기", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
 }
 
 local OFF, ADVISE, AUTO = "OFF", "ADVISE", "AUTO"
@@ -110,6 +110,7 @@ local m_governorMoved = -100
 local m_scouted = false            -- the scout has been ordered
 local m_blind = nil                -- plot index of the enemy land we march on, their cities unseen
 local m_found, m_foundAt = nil, nil   -- FindTarget's answer, and the m_clock it was worked out at
+local m_resting = {}               -- unitID -> has nowhere to explore until somebody moves
 local m_exploring = {}             -- unitID -> { x, y } it is exploring towards
 local m_refused = {}               -- city-states the game would not let us declare war on
 local m_outlook = nil              -- what taking the enemy capital needs, for the screen
@@ -1241,6 +1242,26 @@ function ReachablePlots(unit)
 	return out
 end
 
+function IsFresh(unit)
+	return unit:GetMovesRemaining() >= unit:GetMaxMoves()
+end
+
+-- A unit trained on top of another of its kind may neither fortify nor skip: it has to step aside.
+function PlanMakeRoom(unit)
+	local x, y, class, shared = unit:GetX(), unit:GetY(), UnitInfo(unit).FormationClass, false
+	for _, u in Players[Me()]:GetUnits():Members() do
+		if u:GetID() ~= unit:GetID() and u:GetX() == x and u:GetY() == y
+			and UnitInfo(u).FormationClass == class then shared = true end
+	end
+	if not shared then return nil end
+	local best, bestDistance
+	for _, plot in ipairs(ReachablePlots(unit)) do
+		local d = Map.GetPlotDistance(x, y, plot:GetX(), plot:GetY())
+		if not best or d < bestDistance then best, bestDistance = plot, d end
+	end
+	return best and PlanMove(unit, "make_room", best:GetX(), best:GetY())
+end
+
 -- One turn's walk towards (x, y). Only ever gets closer; waits if everything closer is taken.
 -- Second result: "queue" when our own units are in the way, "stuck" when something else is.
 function PlanStep(unit, name, x, y, city)
@@ -1263,7 +1284,7 @@ function PlanStep(unit, name, x, y, city)
 			local key, owner = n:GetX() .. "," .. n:GetY(), n:GetOwner()
 			if mine[key] then why = "queue"
 			elseif not foreign[key] and not reach[n:GetIndex()] and IsForeign(n) and not AtWarWith(owner)
-				and not m_closed[owner] and next(reach) and unit:GetMovesRemaining() >= 2 then
+				and not m_closed[owner] and next(reach) and IsFresh(unit) then
 				m_closed[owner], m_fields = true, {}
 				Log("closed_border", { player = owner, at = key })
 			end
@@ -1282,7 +1303,7 @@ function PlanExplore(unit)
 			return plan
 		end
 		if why == "queue" then return nil end
-		if unit:GetMovesRemaining() < 2 then return nil end   -- merely out of breath
+		if not IsFresh(unit) then return nil end   -- merely out of breath
 		m_dead[x .. "," .. y] = Turn() + DEAD_GOAL_TURNS
 	end
 end
@@ -1501,12 +1522,15 @@ function PlanUnit(unit, tries)
 		elseif (info.Combat or 0) > 0 then
 			local plan = IsArmy(unit) and (PlanAction(unit) or PlanCampaign(unit)) or nil
 			if not plan and (not IsArmy(unit) or Explores(unit)) then plan = PlanExplore(unit) end
+			plan = plan or Try("make_room", function() return PlanMakeRoom(unit) end)
 			if plan then return plan end
 			if CanOrder(unit, UnitOperationTypes.FORTIFY) then
 				return { name = "fortify", op = UnitOperationTypes.FORTIFY }
 			end
 		end
 	end
+	local aside = Try("make_room", function() return PlanMakeRoom(unit) end)
+	if aside then return aside end
 	if tries >= MAX_ORDERS_PER_UNIT - 1 and CanOrder(unit, UnitOperationTypes.FORTIFY) then
 		return { name = "fortify", op = UnitOperationTypes.FORTIFY }
 	end
@@ -1515,6 +1539,7 @@ function PlanUnit(unit, tries)
 end
 
 function GiveOrder(unit, plan)
+	m_resting = {}
 	if plan.x then
 		m_pendingMove = { id = unit:GetID(), x = unit:GetX(), y = unit:GetY(), at = m_clock,
 			target = plan.x .. "," .. plan.y,
@@ -1558,7 +1583,24 @@ function DoUnits(player)
 			end
 		end
 	end
+	-- Explorers too: one that fortified for want of movement is never "ready" again by itself.
+	if not plan then
+		for _, u in player:GetUnits():Members() do
+			local id = u:GetID()
+			if not plan and not m_resting[id] and u:GetMovesRemaining() > 0 and (UnitInfo(u).Combat or 0) > 0
+				and not IsRam(u) and (not IsArmy(u) or Explores(u)) and (m_unitOrders[id] or 0) < MAX_ORDERS_PER_UNIT - 1 then
+				plan = Try("plan_explore", function() return PlanExplore(u) end)
+				if plan then unit = u else m_resting[id] = true end
+			end
+		end
+	end
 	unit = unit or player:GetUnits():GetFirstReadyUnit()
+	if unit and (m_unitOrders[unit:GetID()] or 0) >= MAX_ORDERS_PER_UNIT then
+		-- That one takes no orders: do not let it keep the others waiting.
+		for _, u in player:GetUnits():Members() do
+			if u:IsReadyToMove() and (m_unitOrders[u:GetID()] or 0) < MAX_ORDERS_PER_UNIT then unit = u break end
+		end
+	end
 	if not unit then return false end
 	local id = unit:GetID()
 	local tries = m_unitOrders[id] or 0
@@ -1788,7 +1830,7 @@ function OnTurnBegin()
 	m_endTurnAt, m_lastBlock = nil, nil
 	m_turnStart = m_clock
 	m_unitOrders, m_asked, m_badPlots, m_attacked = {}, {}, {}, {}
-	m_fields, m_failedAttacks, m_foundAt = {}, {}, nil
+	m_fields, m_failedAttacks, m_foundAt, m_resting = {}, {}, nil, {}
 	m_pendingMove, m_problem, m_forced = nil, nil, nil
 	Try("state", LogState)
 end

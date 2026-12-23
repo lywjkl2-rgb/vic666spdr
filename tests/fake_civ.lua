@@ -57,11 +57,19 @@ CITIES, UNITS = {}, {}
 local function members(list) return { GetNextCapturedCity = function() return list[#list] end, Members = function() return ipairs(list) end,
 	FindID = function(_, id) for _, u in ipairs(list) do if u.id == id then return u end end end,
 	GetFirstReadyUnit = function() for _, u in ipairs(list) do if u.ready and u:GetMovesRemaining() > 0 then return u end end end } end
+-- Two fighting units on one plot: the game accepts neither fortify nor skip.
+function Stacked(u)
+	for _, o in ipairs(UNITS) do
+		if o ~= u and o.x == u.x and o.y == u.y and o:GetUnitType() == "UNIT_WARRIOR" and u:GetUnitType() == "UNIT_WARRIOR" then return true end
+	end
+end
 function AddUnit(id, kind, x, y)
 	local u = { id = id, x = x, y = y, ready = true, moves = 2, damage = 0 }
 	function u:GetMovesRemaining() return CLOCK < (W.lagUntil or 0) and 0 or self.moves end
 	function u:GetDamage() return self.damage end
 	function u:GetComponentID() return self end
+	function u:GetMaxMoves() return 2 end
+	function u:IsReadyToMove() return self.ready and self:GetMovesRemaining() > 0 end
 	function u:GetID() return self.id end
 	function u:GetX() return self.x end
 	function u:GetY() return self.y end
@@ -180,7 +188,7 @@ UI = {
 		if W.frozen and not (p and p.REASON == "UserForced" and not W.noForce) then return end
 		W.turn = W.turn + 1
 		W.lagUntil = W.lag and CLOCK + W.lag
-		for _, u in ipairs(UNITS) do u.ready = true; u.moves = 2 end
+		for _, u in ipairs(UNITS) do u.ready = not u.asleep; u.moves = 2 end
 		Fire("LocalPlayerTurnBegin") end,
 }
 DefenseTypes = { DISTRICT_GARRISON = 0, DISTRICT_OUTER = 1 }
@@ -195,6 +203,7 @@ CityManager = {
 UnitManager = {
 	GetReachableMovement = function(u)
 		local out = {}
+		if W.rough and u.moves < 2 then return out end   -- hills and woods all around
 		for dir = 0, 5 do local p = Map.GetAdjacentPlot(u.x, u.y, dir)
 			if p and not p.IsImpassable() and not (OWNED[p.GetX() .. "," .. p.GetY()] and not W.war) then out[#out + 1] = p.GetIndex() end end
 		return out end,
@@ -214,11 +223,11 @@ UnitManager = {
 			W.cityHP = W.cityHP - 30
 			if W.cityHP <= 0 then ENEMY_CITIES[1] = nil
 				if W.minor then addCity(p.x, p.y); W.block = 12 else Fire("TeamVictory", 0, 2) end end
-		elseif op == "move" then if not W.stuck then u.x, u.y = p.x, p.y; u.ready = u.id == 3; u.moves = u.moves - 1 end
+		elseif op == "move" then if not W.stuck then u.x, u.y, u.asleep = p.x, p.y, false; u.ready = u.id == 3 or W.rough; u.moves = u.moves - 1 end
 		elseif op == GameInfo.UnitOperations.UNITOPERATION_PILLAGE.Hash then
 			REQUESTS[#REQUESTS] = "pillage"
 			FARMS[u.x .. "," .. u.y] = nil; u.damage = math.max(0, u.damage - 50); u.moves, u.ready = 0, false
-		else u.ready = false end end,
+		elseif not Stacked(u) then u.ready, u.asleep = false, op == "fortify" end end,
 }
 NotificationManager = { GetFirstEndTurnBlocking = function() return W.block or (W.frozen and 11) or 0 end }
 Controls = {}

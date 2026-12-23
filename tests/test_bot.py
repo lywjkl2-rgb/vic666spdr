@@ -182,7 +182,7 @@ def test_closes_popups_only_in_auto_even_between_turns(civ):
     assert civ.eval("POPUPS_CLOSED") >= 4
 
 
-@pytest.mark.parametrize("name", ["NaturalWonderPopup", "NaturalDisasterPopup", "BoostUnlockedPopup", "TechCivicCompletedPopup"])
+@pytest.mark.parametrize("name", ["NaturalWonderPopup", "BoostUnlockedPopup", "TechCivicCompletedPopup"])
 def test_popup_hook_closes_only_when_visible(name):
     lua = LuaRuntime()
     lua.execute("""
@@ -194,6 +194,35 @@ def test_popup_hook_closes_only_when_visible(name):
     lua.execute((MOD / f"SRBot_{name}.lua").read_text())
     lua.execute("hook(); hidden = false; hook()")
     assert lua.eval("included") == name and lua.eval("closed") == 1
+
+
+def test_disaster_popup_is_replaced_by_an_empty_one():
+    # Macedon: the game ignored a ReplaceUIScript for this one, so the file itself is overridden.
+    lua = LuaRuntime()
+    lua.execute("print = function() end; ContextPtr = { SetHide = function(_, h) hidden = h end }")
+    lua.execute((MOD / "NaturalDisasterPopup.lua").read_text())
+    assert lua.eval("hidden") is True
+    info = ET.parse(MOD / "SpeedrunBot.modinfo")
+    assert [f.text for f in info.findall(".//ImportFiles/File")] == ["NaturalDisasterPopup.lua"]
+
+
+def test_explorers_keep_going_every_turn(civ):
+    # Macedon: a unit out of movement fortified, and nobody woke it again.
+    civ.execute("W.rough = true; PlayersVisibility[0].IsRevealed = function(_, x, y) return y < 14 end")
+    clicks(civ, 2)
+    civ.eval("Run")(12)
+    turns = [e["turn"] for e in orders(civ, "explore")]
+    assert len(set(turns)) >= 5 and set(turns) >= set(range(1, 6))
+
+
+def test_new_unit_leaves_a_shared_plot(civ):
+    # Macedon: a warrior trained on top of another refused every order for 8 turns.
+    civ.execute("""PlayersVisibility[0].IsRevealed = function() return true end
+        UNITS[2].ready, UNITS[2].asleep = false, true; AddUnit(9, 'UNIT_WARRIOR', UNITS[2].x, UNITS[2].y)""")
+    clicks(civ, 2)
+    civ.eval("Run")(8)
+    assert orders(civ, "make_room")
+    assert not any(e["ev"] == "force_end_turn" for e in events(civ))
 
 
 def test_log_keeps_korean_text(civ):
