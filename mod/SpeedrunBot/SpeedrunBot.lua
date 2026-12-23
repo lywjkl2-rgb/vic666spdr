@@ -3,7 +3,7 @@
 -- Plan* functions only decide, Do* functions carry the decision out, so both modes agree.
 -- It only reads what the player can see.
 
-local VERSION = 10
+local VERSION = 11
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -40,6 +40,8 @@ local ATTACK_SECONDS = 4           -- attacks are animated, their result shows u
 local RETRY_SECONDS = 1.5          -- wait this long for an order to take effect
 local MAX_ATTEMPTS = 4             -- then ask the player
 local POPUP_SECONDS = 1.0          -- how long AUTO leaves a popup up
+local MINOR_DISTANCE = 12          -- a city-state this close is worth taking while the enemy is out of reach
+local KEEP_EXPLORING = 2           -- units that go on looking for the enemy meanwhile
 local EXPLORERS = 6                -- more units do not find the enemy any sooner
 local EXPLORE_APART = 8            -- explorers pick goals at least this far from each other
 local MIN_CITY_DISTANCE = 4
@@ -88,7 +90,10 @@ local m_over = false               -- the game has been won or lost
 local m_rally = nil                -- { x, y, tx, ty }: where the army gathers for that target
 local m_assault = false            -- true: everybody advances; false: gather at the rally point
 local m_forced = nil               -- forced end-turn requests this turn
+local m_target = nil               -- "x,y" of the city the army is after
+local Field, CityOutlook           -- defined further down
 local m_exploring = {}             -- unitID -> { x, y } it is exploring towards
+local m_refused = {}               -- city-states the game would not let us declare war on
 local m_outlook = nil              -- what taking the enemy capital needs, for the screen
 local m_warAsked = nil             -- player we declared war on
 local m_badPlots = {}              -- plots a unit failed to move to this turn
@@ -440,29 +445,76 @@ local function AtWarWith(playerID)
 	return Players[Me()]:GetDiplomacy():IsAtWarWith(playerID)
 end
 
--- Nearest original capital we have seen and do not own: { player, x, y }.
-local function FindTarget()
-	local vis, home = PlayersVisibility[Me()], nil
+-- { player, x, y, city, distance } for a city of p, or nil if not seen or no land route is known.
+local function AsTarget(p, city, home)
+	local x, y = city:GetX(), city:GetY()
+	if not PlayersVisibility[Me()]:IsRevealed(x, y) then return nil end
+	if not home or not Field(x, y, true)[Map.GetPlot(home:GetX(), home:GetY()):GetIndex()] then return nil end
+	return { player = p:GetID(), x = x, y = y, city = city, minor = not p:IsMajor(),
+		distance = Map.GetPlotDistance(home:GetX(), home:GetY(), x, y) }
+end
+
+-- Nearest city that passes accept(player, city).
+local function NearestCity(accept)
+	local home, best
 	for _, city in Players[Me()]:GetCities():Members() do home = home or city end
-	local best, bestDistance
+	for _, unit in Players[Me()]:GetUnits():Members() do home = home or unit end
 	for _, p in ipairs(PlayerManager.GetAlive()) do
-		if p:GetID() ~= Me() and p:IsMajor() then
+		if p:GetID() ~= Me() then
 			for _, city in p:GetCities():Members() do
-				local x, y = city:GetX(), city:GetY()
-				if vis:IsRevealed(x, y) and city:IsOriginalCapital() then
-					local d = home and Map.GetPlotDistance(home:GetX(), home:GetY(), x, y) or 0
-					if not best or d < bestDistance then
-						best, bestDistance = { player = p:GetID(), x = x, y = y, city = city, distance = d }, d
-					end
-				end
+				local t = accept(p, city) and AsTarget(p, city, home)
+				if t and (not best or t.distance < best.distance) then best = t end
 			end
 		end
 	end
 	return best
 end
 
+-- The enemy's original capital: taking it wins the game.
+local function FindCapital()
+	return NearestCity(function(p, city) return p:IsMajor() and city:IsOriginalCapital() end)
+end
+
+local function IsFar(capital)
+	return Turn() >= FAR_TURN and (not capital or capital.distance > FAR_DISTANCE)
+end
+
+-- A city-state that a normal rush can take, as an extra city near home.
+local function FindMinor()
+	local minor = NearestCity(function(p)
+		if p:IsMajor() or m_refused[p:GetID()] or (p.IsBarbarian and p:IsBarbarian()) then return false end
+		-- Leave the ones the player's envoys have won over alone.
+		return Try("suzerain", function() return p:GetInfluence():GetSuzerain() end) ~= Me()
+	end)
+	if not minor or minor.distance > MINOR_DISTANCE then return nil end
+	if m_target == minor.x .. "," .. minor.y and m_assault then return minor end   -- finish what we started
+	if CountCities(Players[Me()]) >= LATE_CITIES then return nil end
+	local outlook = CityOutlook(minor)
+	if outlook and outlook.walls <= 0 and outlook.needed < LONG_SIEGE then return minor end
+end
+
+-- What the army is after: the enemy capital, or a city-state while that is far away or unknown.
+local function FindTarget()
+	local capital = FindCapital()
+	return IsFar(capital) and FindMinor() or capital
+end
+
+-- While the army takes a city-state, a few units keep looking for the enemy.
+local function KeepsExploring(unit)
+	if FindCapital() then return false end
+	local n = 0
+	for _, u in Players[Me()]:GetUnits():Members() do
+		if (GameInfo.Units[u:GetUnitType()].Combat or 0) >= MIN_FIGHTER then
+			if u:GetID() == unit:GetID() then return true end
+			n = n + 1
+			if n >= KEEP_EXPLORING then return false end
+		end
+	end
+	return false
+end
+
 -- The city's strength and walls as its banner shows them, and how many units taking it needs.
-local function CityOutlook(target)
+function CityOutlook(target)
 	return Try("city_outlook", function()
 		local district = Players[target.player]:GetDistricts():FindID(target.city:GetDistrictID())
 		local defence = district:GetDefenseStrength()
@@ -496,9 +548,7 @@ local function WantsSettler(player)
 	for _, city in player:GetCities():Members() do
 		if settler and city:GetBuildQueue():GetCurrentProductionTypeHash() == settler.Hash then n = n + 1 end
 	end
-	local target = FindTarget()
-	local far = Turn() >= FAR_TURN and (not target or target.distance > FAR_DISTANCE)
-	return n < ((far or Turn() >= RUSH_UNTIL_TURN) and LATE_CITIES or RUSH_CITIES)
+	return n < ((IsFar(FindCapital()) or Turn() >= RUSH_UNTIL_TURN) and LATE_CITIES or RUSH_CITIES)
 end
 
 local function IsArmy(unit)
@@ -685,6 +735,7 @@ local BLOCK_TEXT = {
 	ENDTURN_BLOCKING_GIVE_INFLUENCE_TOKEN = "사절을 보내주세요",
 	ENDTURN_BLOCKING_UNITS = "유닛에 명령을 내려주세요 (스페이스바: 턴 넘기기)",
 	ENDTURN_BLOCKING_COMMEMORATION_AVAILABLE = "집중 전략을 골라주세요",
+	ENDTURN_BLOCKING_CONSIDER_RAZE_CITY = "점령한 도시를 유지할지 골라주세요",
 }
 
 local function PlanMove(unit, name, x, y)
@@ -739,6 +790,11 @@ local function UpdatePhase(player)
 	local target = FindTarget()
 	local rally = target and FindRally(player, target)
 	m_outlook = nil
+	local key = target and target.x .. "," .. target.y
+	if key ~= m_target then            -- the city was taken, or a better one turned up: gather anew
+		m_target, m_assault, m_committed = key, false, {}
+		Log("target", { at = key or "", minor = target and target.minor, distance = target and target.distance })
+	end
 	if not rally then m_assault = false return end
 	local outlook = CityOutlook(target)
 	local needed = outlook and outlook.needed or ASSAULT_UNITS
@@ -751,7 +807,7 @@ local function UpdatePhase(player)
 	local waiting, front, committed = {}, 0, {}
 	for _, unit in player:GetUnits():Members() do
 		local id = unit:GetID()
-		if IsArmy(unit) and unit:GetDamage() < HURT then
+		if IsArmy(unit) and unit:GetDamage() < HURT and not KeepsExploring(unit) then
 			if m_committed[id] then
 				front, committed[id] = front + 1, true
 			elseif Distance(unit, rally) <= RALLY_RADIUS + 1 then
@@ -767,7 +823,7 @@ local function UpdatePhase(player)
 		assault = possible and #waiting >= needed
 	end
 	if outlook then
-		m_outlook = "수도 방어력 " .. math.floor(outlook.defence + 0.5) .. (outlook.walls > 0 and " + 성벽" or "")
+		m_outlook = (target.minor and "도시국가" or "수도") .. " 방어력 " .. math.floor(outlook.defence + 0.5) .. (outlook.walls > 0 and " + 성벽" or "")
 			.. " · 집결 " .. (#waiting + front) .. "/" .. needed .. (possible and "" or " · 공성추 필요")
 	end
 	if assault and #waiting >= (m_assault and WAVE_UNITS or needed) then
@@ -802,6 +858,11 @@ local function DoWar(player)
 	local may, ask = MayAsk("war")
 	if not may then return false end
 	ask.what = target.player
+	if ask.n == MAX_ATTEMPTS and target.minor then
+		m_refused[target.player] = true
+		Log("war_refused", { on = target.player })
+		return true
+	end
 	m_warAsked = target.player
 	if ask.n <= 2 then
 		local p = {}
@@ -928,17 +989,17 @@ local function OccupiedPlots()
 	return mine, foreign
 end
 
--- Walking distance from every land plot to (x, y). Our own units on the road are ignored on
+-- Walking distance from every land plot to (x, y); known = true: only over explored ground. Our own units on the road are ignored on
 -- purpose: the game's
 -- pathfinder walks around them, which sent units back and forth between two routes every turn.
-local function Field(x, y)
-	local key = x .. "," .. y
+function Field(x, y, known)
+	local key = x .. "," .. y .. (known and " known" or "")
 	if m_fields[key] then return m_fields[key] end
 	local vis = PlayersVisibility[Me()]
 	local mine, foreign = OccupiedPlots()
 	local function cost(plot)
 		local px, py = plot:GetX(), plot:GetY()
-		if not vis:IsRevealed(px, py) then return 3 end
+		if not vis:IsRevealed(px, py) then return not known and 3 or nil end
 		if plot:IsWater() or plot:IsImpassable() then return nil end
 		local c = math.max(1, plot:GetMovementCost() or 1)
 		if IsForeign(plot) and not AtWarWith(plot:GetOwner()) then c = c + 20 end   -- closed borders
@@ -1113,6 +1174,7 @@ local function PlanForage(unit)
 end
 
 local function Destination(unit)
+	if KeepsExploring(unit) then return nil end
 	local target = FindTarget()
 	local rally = target and FindRally(Players[Me()], target)
 	if not rally then return nil end
@@ -1224,7 +1286,7 @@ local function PlanUnit(unit, tries)
 			if plan then return plan end
 		elseif (info.Combat or 0) > 0 then
 			local plan = IsArmy(unit) and (PlanAction(unit) or PlanCampaign(unit)) or nil
-			if not plan and not (IsArmy(unit) and FindTarget()) then plan = PlanMove(unit, "explore", FindExplorePlot(unit)) end
+			if not plan and not (IsArmy(unit) and FindTarget() and not KeepsExploring(unit)) then plan = PlanMove(unit, "explore", FindExplorePlot(unit)) end
 			if plan then return plan end
 			if CanOrder(unit, UnitOperationTypes.FORTIFY) then
 				return { name = "fortify", op = UnitOperationTypes.FORTIFY }
@@ -1310,6 +1372,17 @@ end
 local function DoEndTurn()
 	if m_endTurnAt and m_clock - m_endTurnAt < END_TURN_RETRY_SECONDS then return end
 	local block = Try("blocking", BlockingName)
+	if block == "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY" and MayAsk("keep_city") then
+		Try("keep_city", function()
+			local city = Players[Me()]:GetCities():GetNextCapturedCity()
+			local p = {}
+			p[UnitOperationTypes.PARAM_FLAGS] = 2   -- "keep", as in the game's RazeCity.lua
+			CityManager.RequestCommand(city, CityCommandTypes.DESTROY, p)
+			Log("keep_city", { city = city:GetID() })
+		end)
+	elseif m_asked.keep_city and block ~= "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY" then
+		m_asked.keep_city.done = true
+	end
 	if block == "ENDTURN_BLOCKING_GOVERNOR_IDLE" then
 		Try("place_governor", function() PlaceGovernor(Players[Me()]) end)
 	elseif m_asked.place_governor then

@@ -36,7 +36,7 @@ GameInfo = {
 Locale = { Lookup = function(s) return s end }
 PlayerOperations = { PARAM_TECH_TYPE = 1, PARAM_CIVIC_TYPE = 2, PARAM_INSERT_MODE = 3, VALUE_EXCLUSIVE = 4, PARAM_BELIEF_TYPE = 6, PARAM_GOVERNOR_TYPE = 7, APPOINT_GOVERNOR = "governor", ASSIGN_GOVERNOR = "assign", PARAM_PLAYER_ONE = 8, PARAM_PLAYER_TWO = 10, DIPLOMACY_DECLARE_WAR = "war", PARAM_CITY_DEST = 9, FOUND_PANTHEON = "pantheon", RESEARCH = "research", PROGRESS_CIVIC = "civic" }
 CityOperationTypes = { PARAM_UNIT_TYPE = 1, PARAM_BUILDING_TYPE = 2, PARAM_INSERT_MODE = 3, PARAM_MILITARY_FORMATION_TYPE = 5, VALUE_EXCLUSIVE = 4, BUILD = "build" }
-CityCommandTypes = { PARAM_UNIT_TYPE = 1, PARAM_MILITARY_FORMATION_TYPE = 2, PARAM_YIELD_TYPE = 3, PURCHASE = "buy" }
+CityCommandTypes = { PARAM_UNIT_TYPE = 1, PARAM_MILITARY_FORMATION_TYPE = 2, PARAM_YIELD_TYPE = 3, PURCHASE = "buy", DESTROY = "destroy" }
 POPUPS_CLOSED = 0
 LuaEvents = { SpeedrunBot_ClosePopups = function() POPUPS_CLOSED = POPUPS_CLOSED + 1 end }
 UnitOperationMoveModifiers = { ATTACK = 16, MOVE_IGNORE_UNEXPLORED_DESTINATION = 64 }
@@ -45,8 +45,8 @@ CombatResultParameters = { ATTACKER = 1, DEFENDER = 2, DAMAGE_TO = 3, FINAL_DAMA
 UnitCommandTypes = { PROMOTE = "promote", PARAM_PROMOTION_TYPE = 1 }
 UnitCommandResults = { PROMOTIONS = 1 }
 MilitaryFormationTypes = { STANDARD_MILITARY_FORMATION = 0 }
-UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", PARAM_MODIFIERS = "mod", RANGE_ATTACK = "range", FOUND_CITY = "found", MOVE_TO = "move", FORTIFY = "fortify", SKIP_TURN = "skip" }
-EndTurnBlockingTypes = { NO_ENDTURN_BLOCKING = 0, ENDTURN_BLOCKING_PANTHEON = 9, ENDTURN_BLOCKING_UNITS = 11, ENDTURN_BLOCKING_GOVERNOR_IDLE = 10 }
+UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", PARAM_MODIFIERS = "mod", PARAM_FLAGS = "flags", RANGE_ATTACK = "range", FOUND_CITY = "found", MOVE_TO = "move", FORTIFY = "fortify", SKIP_TURN = "skip" }
+EndTurnBlockingTypes = { NO_ENDTURN_BLOCKING = 0, ENDTURN_BLOCKING_PANTHEON = 9, ENDTURN_BLOCKING_UNITS = 11, ENDTURN_BLOCKING_GOVERNOR_IDLE = 10, ENDTURN_BLOCKING_CONSIDER_RAZE_CITY = 12 }
 ActionTypes = { ACTION_ENDTURN = "end" }
 Mouse = { eLClick = 1, eRClick = 2 }
 local handlers = {}
@@ -54,7 +54,7 @@ Events = setmetatable({}, { __index = function(_, n) return { Add = function(f) 
 function Fire(n, ...) handlers[n](...) end
 
 CITIES, UNITS = {}, {}
-local function members(list) return { Members = function() return ipairs(list) end,
+local function members(list) return { GetNextCapturedCity = function() return list[#list] end, Members = function() return ipairs(list) end,
 	FindID = function(_, id) for _, u in ipairs(list) do if u.id == id then return u end end end,
 	GetFirstReadyUnit = function() for _, u in ipairs(list) do if u.ready and u:GetMovesRemaining() > 0 then return u end end end } end
 function AddUnit(id, kind, x, y)
@@ -125,7 +125,8 @@ function AddEnemy(x, y)
 	ENEMY_CITIES[1] = c
 	local e = {}
 	function e:GetID() return 1 end
-	function e:IsMajor() return true end
+	function e:GetInfluence() return { GetSuzerain = function() return W.suzerain or -1 end } end
+	function e:IsMajor() return not W.minor end
 	function e:GetDistricts() return { FindID = function(_, id)
 		if id ~= 7 then return nil end
 		return { IsUnderSiege = function() return SIEGE end, GetDefenseStrength = function() return W.defence or 20 end,
@@ -178,7 +179,9 @@ DefenseTypes = { DISTRICT_GARRISON = 0, DISTRICT_OUTER = 1 }
 SIEGE = false
 CityManager = {
 	CanStartCommand = function(_, _, p) return W.canBuy or (W.poor and p[1] == GameInfo.Units.UNIT_SCOUT.Hash) end,
-	RequestCommand = function(_, _, p) REQUESTS[#REQUESTS + 1] = "buy"; W.canBuy = false
+	RequestCommand = function(_, op, p)
+		if op == "destroy" then W.kept = p.flags; W.block = nil return end
+		REQUESTS[#REQUESTS + 1] = "buy"; W.canBuy = false
 		AddUnit(3, p[1] == GameInfo.Units.UNIT_SETTLER.Hash and "UNIT_SETTLER" or "UNIT_WARRIOR", 6, 6) end, RequestOperation = function(c, _, p) REQUESTS[#REQUESTS + 1] = "build"
 	if W.buildDrops > 0 then W.buildDrops = W.buildDrops - 1 else c.prod = p[1] or p[2] end end }
 UnitManager = {
@@ -201,7 +204,8 @@ UnitManager = {
 			if W.stuck then return end
 			u.moves, u.ready, u.damage = 0, false, u.damage + 20
 			W.cityHP = W.cityHP - 30
-			if W.cityHP <= 0 then ENEMY_CITIES[1] = nil; Fire("TeamVictory", 0, 2) end
+			if W.cityHP <= 0 then ENEMY_CITIES[1] = nil
+				if W.minor then addCity(p.x, p.y); W.block = 12 else Fire("TeamVictory", 0, 2) end end
 		elseif op == "move" then if not W.stuck then u.x, u.y = p.x, p.y; u.ready = u.id == 3; u.moves = u.moves - 1 end
 		elseif op == GameInfo.UnitOperations.UNITOPERATION_PILLAGE.Hash then
 			REQUESTS[#REQUESTS] = "pillage"

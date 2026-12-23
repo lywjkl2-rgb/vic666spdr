@@ -411,6 +411,35 @@ def test_far_enemy_means_more_cities(civ, enemy, item):
     assert next(e for e in events(civ) if e["ev"] == "production")["item"] == item
 
 
+def test_takes_and_keeps_a_city_state_while_the_enemy_is_unknown(civ):
+    army(civ, 9)
+    civ.execute("W.minor = true; W.turn = 12")
+    clicks(civ, 2)
+    civ.eval("Run")(60)
+    assert civ.eval("W.war") and civ.eval("W.kept") == 2 and civ.eval("#CITIES") >= 2
+    assert {e["id"] for e in orders(civ, "explore")} >= {2, 10}  # two keep looking for the enemy
+    s = report.summarise(events(civ))
+    assert s["errors"] == [] and not s["victory"]
+
+
+@pytest.mark.parametrize("why", ["W.turn = 1", "W.turn = 12; W.suzerain = 0", "W.turn = 12; W.walls = 100",
+                                 "W.turn = 12; W.warForm = 99"])
+def test_leaves_city_state_alone(civ, why):
+    army(civ, 9)
+    civ.execute("W.minor = true;" + why)
+    clicks(civ, 2)
+    civ.eval("Run")(8 if why == "W.turn = 1" else 25)
+    assert not civ.eval("W.war") and orders(civ, "attack") == []
+
+
+def test_ignores_a_capital_across_the_sea(civ):
+    army(civ)
+    civ.execute("for x = 0, 19 do WALLS[x .. ',9'] = true end")
+    clicks(civ, 2)
+    civ.eval("Run")(20)
+    assert not civ.eval("W.war") and orders(civ, "muster") == [] and orders(civ, "explore")
+
+
 def test_waits_for_movement_at_turn_start(civ):
     army(civ, 3)
     civ.execute("W.lag = 0.3")
