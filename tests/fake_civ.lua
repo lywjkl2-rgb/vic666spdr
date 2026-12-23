@@ -22,6 +22,7 @@ GameInfo = {
 		{ UnitType = "UNIT_BUILDER", FormationClass = "FORMATION_CLASS_CIVILIAN", Combat = 0, BuildCharges = 3, Cost = 50 },
 		{ UnitType = "UNIT_ARCHER", FormationClass = "FORMATION_CLASS_LAND_COMBAT", Combat = 15, RangedCombat = 25, Range = 2, Cost = 60,
 			PromotionClass = "PROMOTION_CLASS_RANGED" } }, "UnitType"),
+	Features = rows({ { F = "a", FeatureType = "FEATURE_FLOODPLAINS_GRASSLAND" }, { F = "b", FeatureType = "FEATURE_BURNING_FOREST" } }, "F"),
 	Resources = rows({ { R = "RESOURCE_IRON", ResourceClassType = "RESOURCECLASS_STRATEGIC" } }, "R"),
 	CivilizationTraits = rows({ { CivilizationType = "CIVILIZATION_ROME", TraitType = "TRAIT_ROME" } }, "CivilizationType"),
 	LeaderTraits = rows({ { LeaderType = "LEADER_TRAJAN", TraitType = "TRAIT_TRAJAN" } }, "LeaderType"),
@@ -163,7 +164,7 @@ function AddEnemy(x, y)
 end
 -- A city-state, player 2, next to the enemy of AddEnemy.
 function AddCityState(x, y)
-	local c = { GetX = function() return x end, GetY = function() return y end, IsOriginalCapital = function() return true end,
+	local c = { GetName = function() return "Bologna" end, GetX = function() return x end, GetY = function() return y end, IsOriginalCapital = function() return true end,
 		GetDistrictID = function() return 7 end }
 	Players[2] = { GetID = function() return 2 end, IsMajor = function() return false end,
 		GetInfluence = function() return { GetSuzerain = function() return -1 end } end,
@@ -195,13 +196,14 @@ GameConfiguration = { GetGameSpeedType = function() return 1 end }
 Options = { GetAppOption = function() return 0 end }
 Game = { GetReligion = function() return { IsInSomePantheon = function() return false end } end, GetLocalPlayer = function() return 0 end, GetCurrentGameTurn = function() return W.turn end }
 OWNED = {}   -- "x,y" -> owner; borders of player 1 are closed in peace
+FEATURES = {}   -- "x,y" -> index in GameInfo.Features
 WALLS, FARMS = {}, {}   -- "x,y" -> true / improvement index
 Map = { GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlotByIndex = function(i)
 	local x, y = i % 20, math.floor(i / 20)
 	local key = x .. "," .. y
 	return { GetX = function() return x end, GetY = function() return y end, IsWater = function() return false end,
 		GetIndex = function() return i end, GetMovementCost = function() return 1 end,
-		GetDistrictType = function() return -1 end, GetResourceType = function() return IRON == key and 0 or -1 end, IsHills = function() return false end,
+		GetFeatureType = function() return FEATURES[key] or -1 end, GetDistrictType = function() return -1 end, GetResourceType = function() return IRON == key and 0 or -1 end, IsHills = function() return false end,
 		GetImprovementType = function() return FARMS[key] or -1 end, IsImprovementPillaged = function() return false end,
 		IsImpassable = function() return WALLS[key] or false end, GetOwner = function() return OWNED[key] or FARMS[key] and 1 or -1 end,
 		IsFreshWater = function() return false end } end }
@@ -237,8 +239,9 @@ UnitManager = {
 		return out end,
 	CanStartCommand = function(u, op) if op == "upgrade" then return u.old or false end return u.promo, { { 77 } } end,
 	RequestCommand = function(u, op, p) REQUESTS[#REQUESTS + 1] = op; if op == "upgrade" then u.old = false return end u.promo = false; u.got = p[1] end,
-	CanStartOperation = function(u, op)
+	CanStartOperation = function(u, op, _, p)
 		if W.frozen then return false end
+		if op == "improve" and p.imp and W.noTech then return false end
 		if op == "improve" then return true, { { 0 }, 0 } end
 		if op ~= "found" then return true end
 		for _, c in ipairs(CITIES) do if dist(c:GetX(), c:GetY(), u.x, u.y) < 4 then return false end end

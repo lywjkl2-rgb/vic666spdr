@@ -529,11 +529,11 @@ def test_keeps_attacking_when_more_defenders_show_up(civ):
     assert [e["at"] for e in events(civ) if e["ev"] == "target"] == ["10,15"] and not civ.eval("W.war2")
 
 
-def at_the_gates(civ, *enemies):
+def at_the_gates(civ, *enemies, health=1000):
     # Amsterdam: warriors next to the city, their army around it.
     army(civ, 8)
     place(civ, *AT_RALLY, (5, 10), (5, 12))
-    civ.execute("W.war, W.field, W.cityHP = true, true, 1000")
+    civ.execute(f"W.war, W.field, W.cityHP = true, true, {health}")
     clicks(civ, 2)
     civ.eval("Run")(3)
     for i, spot in enumerate([(9, 14), (9, 15), (10, 14), (8, 13), (8, 14)]):
@@ -580,6 +580,60 @@ def test_falls_back_when_outnumbered_in_the_field(civ):
     at_the_gates(civ, *[(12, y, 0) for y in range(10, 19)], *[(13, y, 0) for y in range(10, 19)])
     assert any(e["ev"] == "phase" and not e["assault"] for e in events(civ))
     assert report.summarise(events(civ))["errors"] == []
+
+
+def test_takes_a_weak_city_before_their_army(civ):
+    # Greece v16: Amsterdam stood at 13 without walls for 15 turns while we chased its army.
+    civ.execute("W.defence = 10")
+    done = at_the_gates(civ, (12, 14, 0), (12, 13, 0), (12, 15, 0), (12, 16, 0), health=100)
+    assert any(e["city"] for e in done if e["order"] == "attack")
+
+
+def test_waits_off_the_flood_plain(civ):
+    # Greece v16: 100 to 31 in one turn at the meeting place by the river.
+    army(civ, 5)
+    civ.execute("for x = 5, 7 do for y = 10, 12 do FEATURES[x .. ',' .. y] = 0 end end")
+    clicks(civ, 2)
+    civ.eval("Run")(40)
+    at = [(civ.eval(f"UNITS[{i}].x"), civ.eval(f"UNITS[{i}].y")) for i in range(1, civ.eval("#UNITS") + 1)]
+    assert not [p for p in at if 5 <= p[0] <= 7 and 10 <= p[1] <= 12], at
+
+
+def test_leaves_a_burning_plot(civ):
+    army(civ, 5)
+    place(civ, *AT_RALLY[:5])
+    civ.execute("FEATURES['6,11'] = 1")
+    clicks(civ, 2)
+    civ.eval("Run")(5)
+    assert not civ.eval("(function() for _, u in ipairs(UNITS) do if u.x == 6 and u.y == 11 then return true end end end)()")
+
+
+def test_builder_skips_what_the_game_greys_out(civ):
+    owned_land(civ)
+    civ.execute("IRON = '7,5'; W.noTech = true")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    civ.execute("AddUnit(30, 'UNIT_BUILDER', 7, 5)")
+    civ.eval("Run")(4)
+    assert orders(civ, "improve") == []
+
+
+def test_logs_damage_from_disasters(civ):
+    army(civ, 5)
+    clicks(civ, 2)
+    civ.eval("Run")(6)
+    civ.execute("UNITS[3].damage = 60")
+    civ.eval("Run")(8)
+    assert [e["lost"] for e in events(civ) if e["ev"] == "hurt"] == [60]
+
+
+def test_suggests_where_to_send_envoys(civ):
+    # Greece v16: Singapore sided with the Netherlands and shot our army in the back.
+    army(civ, 5)
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    civ.execute("AddCityState(6, 15)")
+    assert "Bologna" in civ.eval("Envoys()")
 
 
 def test_weak_unit_does_not_attack(civ):
