@@ -4,7 +4,7 @@
 -- It only reads what the player can see.
 -- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
 
-local VERSION = 21
+local VERSION = 22
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -106,11 +106,22 @@ local RIDER_TECH_PRIORITY = { "TECH_MINING", "TECH_THE_WHEEL", "TECH_MASONRY", "
 	"TECH_HORSEBACK_RIDING", "TECH_ENGINEERING", "TECH_MACHINERY" }
 -- Straight to Political Philosophy: Oligarchy gives melee and anti-cavalry units +4 strength.
 local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_FOREIGN_TRADE", "CIVIC_STATE_WORKFORCE",
-	"CIVIC_EARLY_EMPIRE", "CIVIC_POLITICAL_PHILOSOPHY", "CIVIC_MILITARY_TRADITION" }
-local POLICY_PRIORITY = { "POLICY_URBAN_PLANNING", "POLICY_AGOGE", "POLICY_CONSCRIPTION", "POLICY_DISCIPLINE" }
+	"CIVIC_EARLY_EMPIRE", "CIVIC_POLITICAL_PHILOSOPHY", "CIVIC_MILITARY_TRADITION",
+	-- On to Professional Army: upgrades at half price.
+	"CIVIC_GAMES_RECREATION", "CIVIC_MILITARY_TRAINING", "CIVIC_DEFENSIVE_TACTICS", "CIVIC_FEUDALISM", "CIVIC_MERCENARIES" }
+local POLICY_PRIORITY = { "POLICY_URBAN_PLANNING", "POLICY_AGOGE", "POLICY_PROFESSIONAL_ARMY", "POLICY_CONSCRIPTION", "POLICY_DISCIPLINE" }
 local GOVERNMENT_PRIORITY = { "GOVERNMENT_OLIGARCHY", "GOVERNMENT_CLASSICAL_REPUBLIC", "GOVERNMENT_AUTOCRACY" }
 local GOVERNOR_PRIORITY = { "GOVERNOR_THE_RESOURCE_MANAGER", "GOVERNOR_THE_EDUCATOR", "GOVERNOR_THE_DEFENDER" }
 local PANTHEON_PRIORITY = { "BELIEF_GOD_OF_THE_FORGE", "BELIEF_RELIGIOUS_SETTLEMENTS" }
+
+-- What to dedicate a new age to, and which promotion to take first; anything not listed comes last.
+local DEDICATION_PRIORITY = { "COMMEMORATION_MILITARY", "COMMEMORATION_INFRASTRUCTURE", "COMMEMORATION_SCIENTIFIC", "COMMEMORATION_ECONOMIC" }
+local PROMOTION_PRIORITY = {
+	"PROMOTION_ELITE_GUARD", "PROMOTION_EXPERT_MARKSMAN",         -- a second attack each turn
+	"PROMOTION_BATTLECRY", "PROMOTION_COMMANDO", "PROMOTION_URBAN_WARFARE", "PROMOTION_ZWEIHANDER", "PROMOTION_TORTOISE",
+	"PROMOTION_VOLLEY", "PROMOTION_ARROW_STORM", "PROMOTION_INCENDIARIES", "PROMOTION_EMPLACEMENT",
+	"PROMOTION_THRUST", "PROMOTION_SCHILTRON", "PROMOTION_HOLD_THE_LINE", "PROMOTION_CHOKE_POINTS", "PROMOTION_ECHELON" }
+local SCREEN_SECONDS = 1.5         -- how long a leader stays on screen before AUTO ends the talk
 
 -- AUTO waits while one of these screens is open; the player handles them, leader meetings included.
 local PLAYER_SCREENS = { "DiplomacyActionView", "DiplomacyDealView", "GovernmentScreen", "GovernorPanel", "TechTree", "CivicsTree", "ReligionScreen",
@@ -168,6 +179,8 @@ local m_enemies, m_enemiesAt = {}, nil   -- what can hurt us, worked out once pe
 local m_tradeOp = nil              -- the game's name for plundering a trade route, false if there is none
 local m_quick = false              -- the city can be had now
 local m_finish = false             -- the city is about to fall
+local m_leaderSince, m_leaderTries = nil, 0   -- since when a leader has been on screen; attempts to end the talk
+local m_apiLogged = {}
 local m_decided = nil             -- turn for which "their army or the city first" is settled
 local m_noView = {}                -- "x,y>tx,ty" -> an archer standing there cannot see that target
 local m_clearing, m_focus, m_lastFight = false, nil, 0   -- enemy units first; the one to go for; turn of the last combat
@@ -1018,10 +1031,12 @@ function KnownCityPlots()
 end
 
 -- A city closer to a foreign one than to ours breaks away within 25 turns.
+-- Leaves out a city of ours at x, y itself: it is the one in question.
 function StaysLoyal(x, y)
 	local own, foreign = nil, 1e9
 	for _, city in Players[Me()]:GetCities():Members() do
-		own = math.min(own or 1e9, Map.GetPlotDistance(city:GetX(), city:GetY(), x, y))
+		local itself = city:GetX() == x and city:GetY() == y
+		own = itself and own or math.min(own or 1e9, Map.GetPlotDistance(city:GetX(), city:GetY(), x, y))
 	end
 	for _, p in ipairs(PlayerManager.GetAlive()) do
 		if p:GetID() ~= Me() and p:IsMajor() then
@@ -1538,6 +1553,7 @@ function PlanAttack(unit, last)
 			and Try("combat_preview", function() return Preview(unit, t.x, t.y, ranged) end)
 		-- Never throw a unit away, except for the blow that takes the city.
 		local capital = t.city and goal and t.x == goal.x and t.y == goal.y
+		if see and t.city and ranged and see.hurt - see.dealt >= see.health - 1 then see = nil end   -- down already, only a soldier can take it
 		if see and t.city and ranged then see.kills = false end     -- arrows do not take cities
 		if see and t.city and see.dealt < MIN_CITY_DAMAGE and not see.kills then see = nil end
 		if see and see.taken > 0 and see.left < KEEP_HP and not see.kills
@@ -2096,7 +2112,14 @@ end
 
 -- Better weapons for the units we have, as soon as the game allows it (gold, resource, own territory).
 function DoUpgrades(player)
-	for _, unit in player:GetUnits():Members() do
+	local units = {}
+	for _, unit in player:GetUnits():Members() do units[#units + 1] = unit end
+	table.sort(units, function(a, b)        -- the most experienced gets the gold
+		local x, y = Reserve(a), Reserve(b)
+		if x ~= y then return x > y end
+		return a:GetID() < b:GetID()
+	end)
+	for _, unit in ipairs(units) do
 		if IsArmy(unit) and UnitManager.CanStartCommand(unit, UnitCommandTypes.UPGRADE, false, true) then
 			local key = "upgrade" .. unit:GetID()
 			if not m_asked[key] then       -- once per turn
@@ -2110,6 +2133,28 @@ function DoUpgrades(player)
 	return false
 end
 
+-- Next to an enemy city that its next blow would take?
+function CanTake(unit)
+	if IsRanged(unit) then return false end
+	for _, t in ipairs(TargetsInReach(unit, 1)) do
+		local see = t.city and Preview(unit, t.x, t.y, false)
+		if see and see.kills then return true end
+	end
+	return false
+end
+
+function PromotionName(index)
+	local row = Try("promotion", function() return GameInfo.UnitPromotions and GameInfo.UnitPromotions[index] end)
+	return row and row.UnitPromotionType or ""
+end
+
+function BestPromotion(list)
+	for _, name in ipairs(PROMOTION_PRIORITY) do
+		for _, index in ipairs(list) do if PromotionName(index) == name then return index end end
+	end
+	return list[1]
+end
+
 function DoPromotions(player)
 	for _, unit in player:GetUnits():Members() do
 		if IsArmy(unit) then
@@ -2117,13 +2162,16 @@ function DoPromotions(player)
 			local list = ok and results and results[UnitCommandResults.PROMOTIONS]
 			-- Promoting heals 50 but costs the turn: with the enemy close, keep it until it is needed.
 			if list and #list > 0 and unit:GetDamage() < PROMOTE_AT and InDanger(unit:GetX(), unit:GetY()) then list = nil end
+			-- Nor while it can walk into a fallen city.
+			if list and #list > 0 and Try("can_take", function() return CanTake(unit) end) then list = nil end
 			if list and #list > 0 then
 				local may = MayAsk("promote" .. unit:GetID())
 				if may then
 					local p = {}
-					p[UnitCommandTypes.PARAM_PROMOTION_TYPE] = list[1]
+					local pick = BestPromotion(list)
+					p[UnitCommandTypes.PARAM_PROMOTION_TYPE] = pick
 					UnitManager.RequestCommand(unit, UnitCommandTypes.PROMOTE, p)
-					Log("promote", { id = unit:GetID(), promotion = list[1] })
+					Log("promote", { id = unit:GetID(), promotion = pick, item = PromotionName(pick) })
 					return true
 				end
 			elseif m_asked["promote" .. unit:GetID()] then
@@ -2446,16 +2494,138 @@ function BlockingName()
 	return tostring(block)
 end
 
+-- The names an object of the game offers, for the log: what is missing can be put right without guessing.
+function LogApi(name, object, pattern)
+	if m_apiLogged[name] then return end
+	m_apiLogged[name] = true
+	local names, seen = {}, {}
+	local function add(t)
+		if type(t) ~= "table" then return end
+		for k in pairs(t) do
+			if type(k) == "string" and not seen[k] and (not pattern or k:find(pattern)) then seen[k] = true; names[#names + 1] = k end
+		end
+	end
+	pcall(add, object)
+	pcall(function() add(getmetatable(object).__index) end)
+	table.sort(names)
+	for i = 1, #names, 40 do Log("api", { of = name, names = table.concat(names, " ", i, math.min(i + 39, #names)) }) end
+	if #names == 0 then Log("api", { of = name, names = "" }) end
+end
+
+function LogApis()
+	local player = Players[Me()]
+	for name, get in pairs({
+		PlayerOperations = function() return PlayerOperations, "COMMEM" end, Congress = function() return PlayerOperations, "CONGRESS" end,
+		Influence = function() return player:GetInfluence() end, Eras = function() return Game.GetEras() end,
+		Culture = function() return player:GetCulture(), "Gover" end, Destroy = function() return CityDestroyDirectives end,
+		Diplomacy = function() return DiplomacyManager end, WorldCongress = function() return Game.GetWorldCongress() end }) do
+		local ok, object, pattern = pcall(get)
+		if ok then LogApi(name, object, pattern) end
+	end
+end
+
+-- Envoys go where they are closest to making us suzerain, then to the nearest; never to a city we are after.
+function PlanEnvoy(player)
+	local influence, best, bestScore = player:GetInfluence(), nil, nil
+	for _, p in ipairs(PlayerManager.GetAlive()) do
+		local id = p:GetID()
+		if id ~= Me() and not p:IsMajor() and influence:CanGiveTokensToPlayer(id) and not (m_target and m_targetOwner == id) then
+			local sent = Try("envoys_sent", function() return p:GetInfluence():GetTokensReceived(Me()) end) or 0
+			local distance = 99
+			for _, city in p:GetCities():Members() do
+				local home = NearestOwnCity({ GetX = function() return city:GetX() end, GetY = function() return city:GetY() end })
+				if home then distance = math.min(distance, Map.GetPlotDistance(home.x, home.y, city:GetX(), city:GetY())) end
+			end
+			local score = 3 * math.min(sent, 3) - distance - (Suzerain(p) == Me() and 20 or 0)
+			if not best or score > bestScore then best, bestScore = id, score end
+		end
+	end
+	return best
+end
+
+-- Decisions that hold up the end of the turn. Each gets a few tries; after that the player is asked.
+DECISIONS = {
+	ENDTURN_BLOCKING_GIVE_INFLUENCE_TOKEN = function(player)
+		local id = PlanEnvoy(player)
+		if not id then return nil end
+		local p = {}
+		p[PlayerOperations.PARAM_PLAYER_ONE] = id
+		-- Several to give: each one that lands earns new tries.
+		local left = player:GetInfluence():GetTokensToGive()
+		local ask = m_asked.decide_ENDTURN_BLOCKING_GIVE_INFLUENCE_TOKEN
+		if ask and ask.left and left < ask.left then ask.n = 1 end
+		if ask then ask.left = left end
+		UI.RequestPlayerOperation(Me(), PlayerOperations.GIVE_INFLUENCE_TOKEN, p)
+		return id
+	end,
+	ENDTURN_BLOCKING_COMMEMORATION_AVAILABLE = function(_, try)
+		local choices = {}
+		for i, index in ipairs(Game.GetEras():GetPlayerCommemorateChoices(Me())) do
+			local row, rank = GameInfo.CommemorationTypes[index], 99
+			for j, name in ipairs(DEDICATION_PRIORITY) do if row and row.CommemorationType == name then rank = j end end
+			choices[#choices + 1] = { index = index, row = row, rank = 100 * rank + i }
+		end
+		table.sort(choices, function(x, y) return x.rank < y.rank end)
+		-- Each choice by index, then by hash; a heroic age wants more than one.
+		local best = choices[(math.ceil(try / 2) - 1) % math.max(#choices, 1) + 1]
+		if not best then return nil end
+		local p = {}
+		p[PlayerOperations.PARAM_COMMEMORATION_TYPE] = try % 2 == 1 and best.index or best.row and best.row.Hash or best.index
+		UI.RequestPlayerOperation(Me(), PlayerOperations.COMMEMORATE, p)
+		return best.row and best.row.CommemorationType or best.index
+	end,
+	-- The government has been chosen (or is fine as it is): tell the game so.
+	ENDTURN_BLOCKING_CONSIDER_GOVERNMENT_CHANGE = function(player)
+		player:GetCulture():SetGovernmentChangeConsidered(true)
+		return "considered"
+	end,
+	ENDTURN_BLOCKING_WORLD_CONGRESS_SESSION = function()
+		UI.RequestPlayerOperation(Me(), PlayerOperations.WORLD_CONGRESS_SUBMIT_TURN, {})
+		return "submit"
+	end,
+}
+
+-- A leader wants to talk, on our turn or theirs: end it without agreeing to anything.
+function DoLeaders()
+	local open = false
+	for _, name in ipairs({ "DiplomacyActionView", "DiplomacyDealView" }) do
+		local ok, shown = pcall(function() return not ContextPtr:LookUpControl("/InGame/" .. name):IsHidden() end)
+		open = open or (ok and shown)
+	end
+	if not open then m_leaderSince, m_leaderTries = nil, 0 return false end
+	m_leaderSince = m_leaderSince or m_clock
+	if m_clock - m_leaderSince < SCREEN_SECONDS or m_leaderTries >= MAX_ATTEMPTS then return false end
+	m_leaderSince, m_leaderTries = m_clock, m_leaderTries + 1
+	for _, p in ipairs(PlayerManager.GetAliveMajors and PlayerManager.GetAliveMajors() or PlayerManager.GetAlive()) do
+		if p:GetID() ~= Me() then
+			local session = DiplomacyManager.FindOpenSessionID(Me(), p:GetID())
+			if session and session >= 0 then
+				-- Some talks only end once answered.
+				if m_leaderTries % 2 == 0 then DiplomacyManager.AddResponse(session, Me(), "NEGATIVE") end
+				DiplomacyManager.CloseSession(session)
+				Log("leader", { player = p:GetID(), try = m_leaderTries })
+			end
+		end
+	end
+	return true
+end
+
 function DoEndTurn()
 	if m_endTurnAt and m_clock - m_endTurnAt < END_TURN_RETRY_SECONDS then return end
 	local block = Try("blocking", BlockingName)
 	if block == "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY" and MayAsk("keep_city") then
 		Try("keep_city", function()
 			local city = Players[Me()]:GetCities():GetNextCapturedCity()
-			local p = {}
-			p[UnitOperationTypes.PARAM_FLAGS] = 2   -- "keep", as in the game's RazeCity.lua
+			local p, raze = {}, nil
+			-- A city that would soon break away costs us the army that has to take it back.
+			if m_asked.keep_city.n <= 2 and not StaysLoyal(city:GetX(), city:GetY()) then
+				raze = CityDestroyDirectives and CityDestroyDirectives.RAZE
+				p[UnitOperationTypes.PARAM_FLAGS] = raze
+				if raze and not CityManager.CanStartCommand(city, CityCommandTypes.DESTROY, p) then raze = nil end
+			end
+			p[UnitOperationTypes.PARAM_FLAGS] = raze or 2   -- "keep", as in the game's RazeCity.lua
 			CityManager.RequestCommand(city, CityCommandTypes.DESTROY, p)
-			Log("keep_city", { city = city:GetID() })
+			Log("keep_city", { city = city:GetID(), raze = raze ~= nil })
 		end)
 	elseif m_asked.keep_city and block ~= "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY" then
 		m_asked.keep_city.done = true
@@ -2465,6 +2635,16 @@ function DoEndTurn()
 		Try("place_governor", function() PlaceGovernor(Players[Me()]) end)
 	elseif m_asked.place_governor then
 		m_asked.place_governor.done = true
+	end
+	for key, a in pairs(m_asked) do
+		if key:find("^decide_") and key ~= "decide_" .. tostring(block) then a.done = true end
+	end
+	if block and DECISIONS[block] then
+		local may, ask = MayAsk("decide_" .. block)
+		if may then
+			local did = Try(block, function() return DECISIONS[block](Players[Me()], ask.n) end)
+			Log("decide", { on = block, try = ask.n, item = did or "none" })
+		end
 	end
 	if block then
 		if block ~= m_lastBlock then Log("blocked", { by = block }) end
@@ -2586,7 +2766,9 @@ end
 
 function Tick()
 	local player = Players[Me()]
-	if m_over or not player or not player:IsTurnActive() then return end
+	if m_over or not player then return end
+	if Try("leaders", DoLeaders) then return end
+	if not player:IsTurnActive() then return end
 	-- Units get their movement back a moment after the turn begins; ending it before wastes the turn.
 	if m_clock - m_turnStart < SETTLE_SECONDS then return end
 	-- The next turn can look active before it has begun; orders given then would be forgotten.
@@ -2710,6 +2892,7 @@ function OnTurnBegin()
 end
 
 function LogStart()
+	Try("apis", LogApis)
 	local cfg = PlayerConfigurations[Me()]
 	Log("start", {
 		civ = cfg:GetCivilizationTypeName(), leader = cfg:GetLeaderTypeName(),

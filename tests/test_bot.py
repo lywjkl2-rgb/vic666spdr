@@ -1147,3 +1147,104 @@ def test_research_goes_on_with_military_techs():
     names = [n.strip().strip('"') for n in line.replace("\n", " ").split(",") if "TECH_" in n]
     assert names.index("TECH_IRON_WORKING") < next(i for i, n in enumerate(names) if "TECH_MACHINERY" in n)
     assert "TECH_SAILING" not in line
+
+
+# The game's own names for these are from memory: the first real game with v22 has to confirm them.
+DECISIONS = """
+PlayerOperations.GIVE_INFLUENCE_TOKEN, PlayerOperations.COMMEMORATE, PlayerOperations.PARAM_COMMEMORATION_TYPE = "envoy", "commemorate", 21
+PlayerOperations.WORLD_CONGRESS_SUBMIT_TURN = "congress"
+for i, name in ipairs({ "GIVE_INFLUENCE_TOKEN", "COMMEMORATION_AVAILABLE", "CONSIDER_GOVERNMENT_CHANGE", "WORLD_CONGRESS_SESSION" }) do
+    EndTurnBlockingTypes["ENDTURN_BLOCKING_" .. name] = 20 + i
+end
+TOKENS, GIVEN, CHOSEN = 0, {}, nil
+Players[0].GetInfluence = function() return { GetTokensToGive = function() return TOKENS end, CanGiveTokensToPlayer = function(_, id) return id == 2 end } end
+GameInfo.CommemorationTypes = { [0] = { CommemorationType = "COMMEMORATION_RELIGIOUS", Hash = 50 }, { CommemorationType = "COMMEMORATION_SCIENTIFIC", Hash = 51 },
+    { CommemorationType = "COMMEMORATION_INFRASTRUCTURE", Hash = 52 } }
+Game.GetEras = function() return { GetPlayerCommemorateChoices = function() return { 0, 1, 2 } end } end
+local culture = Players[0].GetCulture
+Players[0].GetCulture = function(self) local c = culture(self); c.SetGovernmentChangeConsidered = function() W.block = nil end return c end
+local request = UI.RequestPlayerOperation
+UI.RequestPlayerOperation = function(me, op, p)
+    if op == "envoy" then GIVEN[#GIVEN + 1] = p[PlayerOperations.PARAM_PLAYER_ONE]; TOKENS = TOKENS - 1; if TOKENS == 0 then W.block = nil end
+    elseif op == "commemorate" then CHOSEN = p[21]; W.block = nil
+    elseif op == "congress" then W.block = nil
+    else return request(me, op, p) end
+end
+"""
+
+
+def decide(civ, block):
+    civ.execute("AddEnemy(10, 15); AddCityState(6, 15);" + DECISIONS)
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    turn = civ.eval("W.turn")
+    civ.execute(f"W.block = {block}")
+    civ.eval("Run")(15)
+    assert civ.eval("W.turn") > turn, [e for e in events(civ) if e["ev"] in ("blocked", "decide", "error")]
+
+
+def test_gives_every_envoy(civ):
+    civ.execute("TOKENS = 6")
+    decide(civ, "20 + 1; TOKENS = 6")
+    assert list(civ.eval("GIVEN").values()) == [2] * 6
+
+
+@pytest.mark.parametrize("block", [22, 23, 24])
+def test_decides_what_holds_up_the_turn(civ, block):
+    decide(civ, block)
+    if block == 22:
+        assert civ.eval("CHOSEN") == 2       # Monumentality
+
+
+def test_asks_the_player_when_the_game_does_not_take_the_decision(civ):
+    civ.execute("AddEnemy(10, 15);" + DECISIONS + "Game.GetEras = nil")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    civ.execute("W.block = 22")
+    civ.eval("Run")(15)
+    assert "집중 전략" in civ.eval("LABEL.StatusLabel")
+    assert any(e["ev"] == "error" and "COMMEMORATION" in e["where"] for e in events(civ))
+
+
+@pytest.mark.parametrize("ours", [True, False])
+def test_ends_a_leaders_talk_whoever_has_the_turn(civ, ours):
+    civ.execute("""AddEnemy(10, 15)
+    SESSION, OPEN = 5, true
+    ContextPtr = ContextPtr or {}
+    ContextPtr.LookUpControl = function(_, path) return { IsHidden = function() return not (OPEN and path == "/InGame/DiplomacyActionView") end } end
+    DiplomacyManager.FindOpenSessionID = function(_, id) return id == 1 and SESSION or -1 end
+    DiplomacyManager.AddResponse = function() end
+    DiplomacyManager.CloseSession = function(id) if id == SESSION then SESSION, OPEN = -1, false end end
+    """ + ("" if ours else "Players[0].IsTurnActive = function() return false end"))
+    clicks(civ, 2)
+    civ.eval("Run")(1)
+    assert civ.eval("OPEN")                  # long enough to be seen
+    civ.eval("Run")(3)
+    assert not civ.eval("OPEN")
+
+
+@pytest.mark.parametrize("enemy, raze", [((10, 15), False), ((11, 8), True)])
+def test_razes_a_city_it_could_not_hold(civ, enemy, raze):
+    # Greece v21: the city at 20,14 broke away twice, each time after a hard fight for it.
+    civ.execute(f"""CityDestroyDirectives = {{ RAZE = 3 }}; CityManager.CanStartCommand = function() return true end
+    AddEnemy{enemy}
+    local taken = {{ GetX = function() return 11 end, GetY = function() return 6 end, GetID = function() return 9 end }}
+    local cities = Players[0].GetCities
+    Players[0].GetCities = function(self) local c = cities(self); c.GetNextCapturedCity = function() return taken end return c end""")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    civ.execute("W.block = 12")
+    civ.eval("Run")(3)
+    assert civ.eval("W.kept") == (3 if raze else 2)
+
+
+def test_picks_the_attacking_promotion(civ):
+    civ.execute("""GameInfo.UnitPromotions = { [77] = { UnitPromotionType = "PROMOTION_TORTOISE" }, [78] = { UnitPromotionType = "PROMOTION_BATTLECRY" } }""")
+    assert civ.eval("BestPromotion({ 77, 78 })") == 78 and civ.eval("BestPromotion({ 5, 6 })") == 5
+
+
+def test_no_arrows_at_a_fallen_city():
+    # Greece v21, turn 46: three archers shot at a city with nothing left, and the soldier took a promotion.
+    lua = battle_scene()
+    lua.execute("CITY.health = 1; W1 = Put(0, 'UNIT_WARRIOR', -1, 0); W1.promo = true; W1.damage = 58; Put(0, 'UNIT_ARCHER', 2, 0); SimTurn()")
+    assert lua.eval("SIM.won") and lua.eval("SIM.stats.city[1]") == 1
