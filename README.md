@@ -22,6 +22,52 @@ Tuner를 끈 상태에서 추천, 도시 건설, 연구, 생산, 이동, 총독 
 게임을 켜 둔 채 바꿨는데 화면에 새 버전 번호가 나오지 않으면 게임을 다시 시작합니다.
 최신 모드를 받아 위 폴더를 교체하고, 마지막 `Lua.log`를 `문서\SpeedrunBot_logs`에 날짜를 붙여 보관합니다.
 
+## 폴더 위치 모음
+
+### 노트북 (Windows)
+
+파일 탐색기를 열고(`Win + E`) 주소창에 아래 경로를 붙여넣은 뒤 Enter를 누르면 바로 열립니다.
+
+**1. 게임 기록**: 한 판이 끝나면 여기서 `Lua.log`를 채팅에 올립니다. 게임을 다시 켜면 덮어써지니 그 전에 꺼내세요.
+
+```
+%LOCALAPPDATA%\Firaxis Games\Sid Meier's Civilization VI\Logs
+```
+
+**2. 보관된 지난 기록**: `update_mod.bat`이 업데이트할 때마다 마지막 기록을 `Lua_날짜_시각.log`로 복사해 둡니다. 처음 업데이트하기 전에는 없습니다.
+
+```
+%USERPROFILE%\Documents\SpeedrunBot_logs
+```
+
+**3. 설치된 모드**: `SpeedrunBot.modinfo`를 메모장으로 열면 `version="..."`에서 설치된 버전을 볼 수 있습니다.
+
+```
+%USERPROFILE%\Documents\My Games\Sid Meier's Civilization VI\Mods\SpeedrunBot
+```
+
+**4. 모드 폴더 전체**: 직접 설치할 때 `SpeedrunBot` 폴더를 넣는 곳입니다.
+
+```
+%USERPROFILE%\Documents\My Games\Sid Meier's Civilization VI\Mods
+```
+
+`update_mod.bat`은 직접 저장한 곳에 있습니다. 어디에 뒀는지 모르면 `다운로드` 폴더(`%USERPROFILE%\Downloads`)부터 확인하세요.
+
+2~4번이 열리지 않으면 문서 폴더가 OneDrive로 옮겨진 경우입니다. `%USERPROFILE%\Documents`를 `%USERPROFILE%\OneDrive\문서` 또는 `%USERPROFILE%\OneDrive\Documents`로 바꿔 보세요.
+
+### GitHub
+
+| 위치 | 내용 |
+|---|---|
+| [`mod/SpeedrunBot`](mod/SpeedrunBot) | 게임에 설치하는 모드 |
+| [`tools/update_mod.bat`](tools/update_mod.bat) | 노트북에서 더블클릭하는 업데이트 파일 |
+| [`sim`](sim) | 전투 시뮬레이터와 설명 |
+| [`sim/colab.ipynb`](https://colab.research.google.com/github/lywjkl2-rgb/vic666spdr/blob/claude/nice-ritchie-ujxt87/sim/colab.ipynb) | 시뮬레이터를 Colab에서 바로 열기 |
+| [기록](#기록) | 지금까지 한 게임의 결과 |
+
+`tests`와 `tools/report.py`는 개발용이라 확인하지 않아도 됩니다.
+
 ## 사용
 
 | 조작 | 동작 |
