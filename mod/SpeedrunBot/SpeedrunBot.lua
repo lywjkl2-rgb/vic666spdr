@@ -4,7 +4,7 @@
 -- It only reads what the player can see.
 -- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
 
-local VERSION = 20
+local VERSION = 21
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -14,7 +14,7 @@ local RUSH_UNTIL_TURN = 60         -- no win by then: expand to LATE_CITIES as w
 local LATE_CITIES = 3
 local FAR_TURN = 12                -- enemy capital still unknown by then, or further away than
 local FAR_DISTANCE = 12            -- this: more cities first, a one-city rush arrives too late
-local ASSAULT_UNITS = 5            -- healthy units at the rally point before we attack together, at least
+local ASSAULT_UNITS = 8            -- healthy units at the rally point before we attack together, at least
 local MAX_NEEDED = 18              -- and at most, however strong the city
 local FIGHT_MARGIN = 5             -- strength the city turns out to have on top of the number shown
 local HEALING_ALLOWANCE = 1.5      -- damage to plan for, relative to the city's health
@@ -98,9 +98,12 @@ local PLOT_VALUE = { strategic = 30, resource = 15, hills = 8, flat = 5 }
 local MIN_CITY_DISTANCE = 4
 local SETTLE_SEARCH_RADIUS = 7
 
-local TECH_PRIORITY = { "TECH_MINING", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_MASONRY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING" }
+local TECH_PRIORITY = { "TECH_MINING", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_MASONRY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING",
+	-- A longer war needs better soldiers: crossbows, then men-at-arms.
+	"TECH_THE_WHEEL", "TECH_ENGINEERING", "TECH_MACHINERY", "TECH_POTTERY", "TECH_WRITING", "TECH_HORSEBACK_RIDING", "TECH_CURRENCY", "TECH_APPRENTICESHIP" }
 -- Civs with cavalry of their own: chariots (strength 28, no resource needed) come first.
-local RIDER_TECH_PRIORITY = { "TECH_MINING", "TECH_THE_WHEEL", "TECH_MASONRY", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING" }
+local RIDER_TECH_PRIORITY = { "TECH_MINING", "TECH_THE_WHEEL", "TECH_MASONRY", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING",
+	"TECH_HORSEBACK_RIDING", "TECH_ENGINEERING", "TECH_MACHINERY" }
 -- Straight to Political Philosophy: Oligarchy gives melee and anti-cavalry units +4 strength.
 local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_FOREIGN_TRADE", "CIVIC_STATE_WORKFORCE",
 	"CIVIC_EARLY_EMPIRE", "CIVIC_POLITICAL_PHILOSOPHY", "CIVIC_MILITARY_TRADITION" }
@@ -165,6 +168,7 @@ local m_enemies, m_enemiesAt = {}, nil   -- what can hurt us, worked out once pe
 local m_tradeOp = nil              -- the game's name for plundering a trade route, false if there is none
 local m_quick = false              -- the city can be had now
 local m_finish = false             -- the city is about to fall
+local m_decided = nil             -- turn for which "their army or the city first" is settled
 local m_noView = {}                -- "x,y>tx,ty" -> an archer standing there cannot see that target
 local m_clearing, m_focus, m_lastFight = false, nil, 0   -- enemy units first; the one to go for; turn of the last combat
 local m_health = {}                -- unit -> damage at the start of the turn plus what fighting has added
@@ -1305,7 +1309,8 @@ end
 
 -- Fight their army first? Sets m_clearing and m_focus; true if we had better fall back.
 function UpdateField(target, outlook, front)
-	local was = m_clearing
+	local was, quick = m_clearing, m_quick
+	local fresh = m_decided ~= Turn()
 	m_clearing, m_focus, m_quick = false, nil, false
 	if not m_assault or #front == 0 or not AtWarWith(target.player) then return false end
 	local enemies = FieldEnemies(target, front)
@@ -1319,14 +1324,16 @@ function UpdateField(target, outlook, front)
 		if not m_focus or e.cost < m_focus.cost or (e.cost == m_focus.cost and e.id < m_focus.id) then m_focus = e end
 	end
 	local falling = FallsFast(target, outlook, front)
-	m_quick = falling or m_finish
+	-- Settled once a turn: units that change their mind halfway walk to and fro and never strike.
+	m_quick = falling or m_finish or (quick and not fresh)
 	falling = m_quick
 	if outlook then
 		local health = outlook.district:GetMaxDamage(DefenseTypes.DISTRICT_GARRISON)
 		falling = falling or outlook.walls <= 0 and outlook.district:GetDamage(DefenseTypes.DISTRICT_GARRISON) >= FINISH * health
 	end
 	if Turn() - m_lastFight >= STALEMATE_TURNS then m_lastFight, m_stalemate = Turn(), Turn() + STALEMATE_TURNS end
-	m_clearing = #enemies > 0 and #front < FIELD_ODDS * #enemies and not falling and Turn() >= m_stalemate
+	m_clearing = #enemies > 0 and #front < FIELD_ODDS * #enemies and not falling and Turn() >= m_stalemate and (fresh or was)
+	m_decided = Turn()
 	if m_clearing ~= was then
 		Log("field", { clearing = m_clearing, enemies = #enemies, front = #front, quick = m_quick, ours = ours, theirs = theirs })
 	end

@@ -1,3 +1,4 @@
+import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -16,7 +17,10 @@ def civ():
     lua = LuaRuntime()
     lua.execute((ROOT / "tests/fake_civ.lua").read_text())
     lua.execute('AddUnit(1, "UNIT_SETTLER", 5, 5); AddUnit(2, "UNIT_WARRIOR", 6, 5)')
-    lua.execute((MOD / "SpeedrunBot.lua").read_text())
+    # The scenes below are built around a force of six; the mod's own number is tuned and moves.
+    code, n = re.subn(r"^local ASSAULT_UNITS = \d+", "local ASSAULT_UNITS = 6", (MOD / "SpeedrunBot.lua").read_text(), flags=re.M)
+    assert n == 1
+    lua.execute(code)
     return lua
 
 
@@ -324,7 +328,7 @@ def test_saves_gold_instead_of_buying_scouts(civ):
 
 
 def test_no_war_with_too_few_units(civ):
-    army(civ, 4)      # one short of ASSAULT_UNITS
+    army(civ, 5)      # one short
     clicks(civ, 2)
     civ.eval("Run")(20)
     assert not civ.eval("W.war") and orders(civ, "attack") == []
@@ -566,8 +570,10 @@ def test_finishes_the_damaged_enemy_first(civ):
 
 def test_goes_for_enemies_out_of_reach_instead_of_the_city(civ):
     done = at_the_gates(civ, (12, 12, 0), (12, 13, 0), (13, 13, 0))
-    assert any(e["order"] == "hunt" for e in done)
-    assert not any(e["order"] == "advance" for e in done)
+    # They turn up in the middle of a turn: what that turn was for stands, from the next one on it is them.
+    later = [e for e in done if e["turn"] > done[0]["turn"]]
+    assert any(e["order"] == "hunt" for e in later)
+    assert not any(e["order"] == "advance" for e in later)
 
 
 def test_army_that_will_not_fight_does_not_stall_the_attack(civ):
@@ -1107,3 +1113,37 @@ def test_does_not_leave_a_damaged_city_for_the_capital(civ, health, stays):
     civ.eval("Run")(3)
     left = [e for e in events(civ)[before:] if e["ev"] == "target" and e["at"] == "10,6"]
     assert bool(left) != stays
+
+
+def changes_of_mind(code, seed):
+    """Turns of a simulated war in which the bot dropped "their army first" and then went back to it."""
+    sys.path.insert(0, str(ROOT / "sim"))
+    import battle
+    lua = battle.LuaRuntime()
+    lua.execute((ROOT / "tests/fake_civ.lua").read_text())
+    lua.execute((ROOT / "sim/world.lua").read_text())
+    lua.eval("SIM.setup")(seed, lua.table_from(battle.scenario(seed)))
+    lua.execute(code + battle.DRIVER)
+    lua.execute("""BACK, DROPPED = 0, nil
+    local log = Log
+    function Log(ev, f)
+        if ev == "field" and not f.clearing then DROPPED = SIM.turn
+        elseif ev == "field" and DROPPED == SIM.turn then BACK = BACK + 1 end
+        return log(ev, f)
+    end""")
+    lua.eval("SimPlay")(65)
+    return lua.eval("BACK")
+
+
+def test_settles_once_a_turn_whether_army_or_city_comes_first():
+    # Greece v20, turns 28 and 29: changed its mind up to three times a turn, and nobody struck.
+    code = (ROOT / "mod/SpeedrunBot/SpeedrunBot.lua").read_text()
+    assert [changes_of_mind(code, seed) for seed in (3, 19)] == [0, 0]      # v20 does it in battle 19
+
+
+def test_research_goes_on_with_military_techs():
+    text = (ROOT / "mod/SpeedrunBot/SpeedrunBot.lua").read_text()
+    line = text.split("local TECH_PRIORITY = {")[1].split("}")[0]
+    names = [n.strip().strip('"') for n in line.replace("\n", " ").split(",") if "TECH_" in n]
+    assert names.index("TECH_IRON_WORKING") < next(i for i, n in enumerate(names) if "TECH_MACHINERY" in n)
+    assert "TECH_SAILING" not in line

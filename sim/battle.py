@@ -63,7 +63,7 @@ def scenario(seed):
     r = random.Random(seed)
     return dict(start=12, distance=r.choice([9, 10, 11, 12, 13]), rough=r.uniform(0.25, 0.5), ours=3, theirs=r.choice([3, 4, 4, 5]),
                 ourRate=r.uniform(5.5, 7.5), theirRate=r.uniform(4.0, 7.0), income=r.uniform(6, 10), bonus=0,
-                wallTurn=r.choice([35, 38, 42, 46, 50, 99]), wallHealth=50, oligarchy=48, horses=r.choice([40, 45, 99]),
+                wallTurn=r.choice([35, 38, 42, 46, 50, 66]), wallHealth=50, oligarchy=48, horses=r.choice([40, 45, 99]), steel=r.choice([42, 48, 55]), guard=r.uniform(0.4, 0.8),
                 floods=0.05, aggression=r.uniform(0.7, 1.0), caution=r.uniform(0.3, 0.8), retreat=r.choice([50, 60, 70]), chase=r.choice([5, 6, 7]))
 
 

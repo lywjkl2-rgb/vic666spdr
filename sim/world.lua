@@ -349,8 +349,11 @@ local function enemyTurn()
 	local list = {}
 	for i, u in ipairs(units[1]) do list[i] = u end
 	-- One of them guards the city when we are near.
+	-- Logged cities stood empty about every other turn, even with us at the gates.
 	local guard = occupant(plotAt(c.x, c.y))
-	if S.war and close <= 3 and not guard then
+	local stays = rnd() < S.guard
+	if guard and not stays then guard = nil end
+	if S.war and close <= 3 and not guard and stays then
 		for _, u in ipairs(list) do
 			if not guard and not u.info.RangedCombat and dist(u.x, u.y, c.x, c.y) <= 2 and moveTo(u, plotAt(c.x, c.y)) then guard = u; u.moves = 0 end
 		end
@@ -475,7 +478,7 @@ function S.endTurn()
 		S.enemyStock = S.enemyStock - GameInfo.Units[pick].Cost
 		spawn(1, pick, c.x, c.y)
 		local r = rnd()
-		S.next = S.turn >= S.horses and r < 0.35 and "UNIT_HORSEMAN" or S.turn >= 25 and r < 0.65 and "UNIT_ARCHER"
+		S.next = S.turn >= S.steel and rnd() < 0.5 and "UNIT_SWORDSMAN" or S.turn >= S.horses and r < 0.35 and "UNIT_HORSEMAN" or S.turn >= 25 and r < 0.65 and "UNIT_ARCHER"
 			or S.turn >= 40 and "UNIT_SPEARMAN" or "UNIT_WARRIOR"
 	end
 	-- Ours.
