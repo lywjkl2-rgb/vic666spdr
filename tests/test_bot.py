@@ -1369,3 +1369,48 @@ def test_a_few_more_guards_do_not_call_off_the_city_state(civ):
         CityOutlook = function(t) local o = real(t); if o and t.minor then o.needed = 9 end; return o end""")
     civ.eval("Run")(4)
     assert [e["at"] for e in events(civ) if e["ev"] == "target"] == ["9,14"]
+
+
+def closed_land(civ):
+    """The enemy city at (10,15) in the middle of a wide country of its own."""
+    army(civ, 8)
+    civ.execute("""
+        W.turn = 40
+        for x = 0, 25 do for y = 9, 25 do OWNED[x .. "," .. y] = 1 end end
+    """)
+
+
+def test_gathers_in_front_of_the_border_of_the_enemy(civ):
+    # Poland v26: the only free land near the city lay behind the enemy's country, and 20 units got stuck on the way there.
+    closed_land(civ)
+    civ.execute('OWNED["10,19"], OWNED["10,20"], OWNED["9,19"] = nil, nil, nil')
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    rally = next(e for e in events(civ) if e["ev"] == "rally")
+    assert rally["y"] == 8
+
+
+def test_an_army_that_stands_still_attacks_from_there(civ):
+    army(civ, 9)
+    civ.execute("""
+        FindRally = function() return { x = 0, y = 15 } end    -- out of reach
+        PlanStep = function() return nil end
+        W.turn = 40
+    """)
+    clicks(civ, 2)
+    for turn in range(41, 48):
+        civ.execute(f"W.turn = {turn}")
+        civ.eval("Run")(8)
+    stuck = [e["turn"] for e in events(civ) if e["ev"] == "stuck"]
+    assert stuck and 43 <= stuck[0] <= 46
+    assert [e for e in events(civ) if e["ev"] == "phase" and e["assault"]]
+
+
+def test_a_new_government_gets_every_policy_card_again(civ):
+    # Greece v25 and Poland v26: the slots still read as filled, but the upkeep discount was gone after Oligarchy.
+    civ.execute("W.slots[0], W.slots[1], W.cost = 0, 2, 0; W.gov, W.govOpen = 0, true")
+    clicks(civ, 2)
+    civ.eval("Run")(8)
+    assert [e for e in events(civ) if e["ev"] == "government"]
+    asked = [e["items"].split() for e in events(civ) if e["ev"] == "policy"]
+    assert len(asked) == 1 and len(asked[0]) == 2

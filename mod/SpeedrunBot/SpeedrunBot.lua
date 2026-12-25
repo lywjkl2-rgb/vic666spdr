@@ -4,7 +4,7 @@
 -- It only reads what the player can see.
 -- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
 
-local VERSION = 26
+local VERSION = 27
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -32,6 +32,10 @@ local MIN_CITY_DAMAGE = 5          -- hitting a city for less (walls, no ram) on
 local WAVE_UNITS = 2               -- reinforcements leave the rally point in groups of this size
 local REGROUP_BELOW = 3            -- healthy units left at the front: fall back and gather again
 local RALLY_DISTANCE = 4           -- rally point's distance from the enemy capital
+local RALLY_LIMIT = 14             -- and at most, where their borders keep us from getting closer
+local RALLY_DETOUR = 10            -- movement points the usual rally point may cost beyond one in front of the border
+local STEP_GAIN = 8                -- a lesser city of the enemy comes before the capital only if it is this much closer
+local STUCK_TURNS = 4              -- the army has not moved for this long: attack from where it stands
 local RALLY_RADIUS = 2             -- units wait this close to the rally point
 local MIN_FIGHTER = 20             -- weaker units (scouts, slingers) scout instead of fighting
 local MAX_ARMY = 12
@@ -165,10 +169,13 @@ local m_attacked = {}              -- unitID -> already attacked this turn
 local m_siegeSpots = {}            -- unitID -> plot next to the enemy capital it is heading for
 local m_siegeLogged = nil
 local m_over = false               -- the game has been won or lost
+local m_still = { turn = 0, n = 0, at = {} }   -- how long the gathering army has stood still, and where
+local m_refreshed = nil            -- turn on which all policy cards were put in again
 local m_rally = nil                -- { x, y, tx, ty }: where the army gathers for that target
 local m_assault = false            -- true: everybody advances; false: gather at the rally point
 local m_forced = nil               -- forced end-turn requests this turn
 local m_target = nil               -- "x,y" of the city the army is after
+local m_closings = 0               -- how many borders turned out to be closed so far
 local m_closed = {}                -- players whose borders turned out to be closed to us
 local m_dead = {}                  -- "x,y" -> turn until which exploring there is given up
 local m_defenders = {}             -- "x,y" of a city -> most enemy units seen around it at once
@@ -424,6 +431,16 @@ end
 
 -- Policies to slot in: { slotIndex -> policy row }. Fills empty slots, and replaces a
 -- card with a better-ranked one only while changing policies costs nothing.
+function RefreshPolicies(player, free)
+	if m_refreshed == Turn() then return false end
+	if m_asked.government and m_asked.government.done then return true end
+	local row = GameInfo.Policies["POLICY_CONSCRIPTION"]
+	if not free or not row or (Income(player) or 0) >= 0 then return false end
+	local culture = player:GetCulture()
+	for i = 0, culture:GetNumPolicySlots() - 1 do if culture:GetSlotPolicy(i) == row.Index then return true end end
+	return false
+end
+
 function PlanPolicies(player)
 	local culture = player:GetCulture()
 	local used, picks, any = {}, {}, false
@@ -431,9 +448,12 @@ function PlanPolicies(player)
 	local free = Try("policy_cost", function()
 		return culture:GetCostToUnlockPolicies() == 0 and not culture:PolicyChangeMade()
 	end)
-	for i = 0, slots - 1 do used[culture:GetSlotPolicy(i)] = true end
+	-- A new government empties the slots, though they still read as filled: Greece v25 and Poland v26 lost the upkeep of
+	-- some 16 units, 11 to 16 gold a turn, the turn after Oligarchy. So put every card in again, once.
+	local again = RefreshPolicies(player, free)
+	for i = 0, slots - 1 do if not again then used[culture:GetSlotPolicy(i)] = true end end
 	for i = 0, slots - 1 do
-		local current = culture:GetSlotPolicy(i)
+		local current = again and -1 or culture:GetSlotPolicy(i)
 		if current == -1 or free then
 			local slot = GameInfo.GovernmentSlots[culture:GetSlotType(i)].GovernmentSlotType
 			local row = PickByPriority(GameInfo.Policies, PolicyPriority(),
@@ -446,7 +466,7 @@ function PlanPolicies(player)
 			if row and (current == -1 or Rank(row.Index) < Rank(current)) then used[row.Index] = true; picks[i] = row; any = true end
 		end
 	end
-	return any and picks or nil
+	return any and picks or nil, again
 end
 
 -- The request format is not documented, so each attempt uses a different one.
@@ -481,7 +501,7 @@ function DoPolicies(player)
 			last.done = true
 		end
 	end
-	local picks = PlanPolicies(player)
+	local picks, again = PlanPolicies(player)
 	if not picks then
 		if last then last.done = true end
 		return false
@@ -489,6 +509,7 @@ function DoPolicies(player)
 	local may, ask = MayAsk("policy")
 	if not may then return false end
 	ask.want, ask.done = picks, nil
+	if again then m_refreshed = Turn() end
 	local clear, add = PolicyRequest(culture, picks, ask.n)
 	local names = {}
 	for _, row in pairs(picks) do
@@ -749,7 +770,7 @@ function FindStep(goal)
 					local easy = o.walls <= 0 and o.needed < LONG_SIEGE
 					-- Poland v25 found the capital on turn 40, nearer than the city it had picked before, and marched past it
 					-- into the fire of both.
-					local beyond = not minor and goal and goal.capital and goal.sure and goal.distance <= t.distance
+					local beyond = not minor and goal and goal.capital and goal.sure and goal.distance < t.distance + STEP_GAIN
 						and not hard
 					if beyond then
 						-- not a step towards the capital
@@ -1328,28 +1349,67 @@ function PlanEvade(unit)
 end
 
 -- One fixed meeting place outside their borders, on our side of the enemy capital.
+-- Can at least half of the army still walk to the rally point?
+function CanGather(player, rally)
+	local field, can, n = Field(rally.x, rally.y), 0, 0
+	for _, unit in player:GetUnits():Members() do
+		if IsArmy(unit) then
+			n = n + 1
+			if field[Map.GetPlot(unit:GetX(), unit:GetY()):GetIndex()] then can = can + 1 end
+		end
+	end
+	return 2 * can >= n
+end
+
+-- For how many turns has the army, all but a fifth of it, stood where it stands?
+function StoodStill(units)
+	if m_still.turn ~= Turn() then
+		local at, moved = {}, 0
+		for _, unit in ipairs(units) do
+			local id = unit:GetID()
+			at[id] = unit:GetX() .. "," .. unit:GetY()
+			if at[id] ~= m_still.at[id] then moved = moved + 1 end
+		end
+		m_still = { turn = Turn(), at = at, n = #units > 0 and 5 * moved <= #units and m_still.n + 1 or 0 }
+	end
+	return m_still.n
+end
+
 function FindRally(player, target)
 	local r = m_rally
-	if r and r.tx == target.x and r.ty == target.y
-		and not IsForeign(Map.GetPlot(r.x, r.y)) then return r end
+	if r and r.tx == target.x and r.ty == target.y and not IsForeign(Map.GetPlot(r.x, r.y))
+		and (r.checked == Turn() and r.closed == m_closings or CanGather(player, r)) then
+		r.checked, r.closed = Turn(), m_closings
+		return r
+	end
 	local home
 	for _, city in player:GetCities():Members() do home = home or city end
 	for _, unit in player:GetUnits():Members() do home = home or unit end
 	if not home then return nil end
-	local vis, best, bestScore = PlayersVisibility[Me()], nil, nil
+	-- By the way there, not as the crow flies: Poland v26 was sent around all of America to the far side of the city, and
+	-- 20 units stood still from turn 67 on, when a city-state's border closed the last gap. War opens the target's own
+	-- land, so gather in front of that border.
+	local walk, march = Field(home:GetX(), home:GetY()), Field(target.x, target.y, false, true)
+	local vis, best, bestScore, usual, usualScore = PlayersVisibility[Me()], nil, nil, nil, nil
 	for i = 0, Map.GetPlotCount() - 1 do
 		local plot = Map.GetPlotByIndex(i)
 		local x, y = plot:GetX(), plot:GetY()
 		local d = Map.GetPlotDistance(target.x, target.y, x, y)
-		if d >= RALLY_DISTANCE and d <= RALLY_DISTANCE + 2 and vis:IsRevealed(x, y)
+		if d >= RALLY_DISTANCE and d <= RALLY_LIMIT and vis:IsRevealed(x, y) and walk[i] and march[i]
 			and not plot:IsWater() and not plot:IsImpassable() and not IsForeign(plot) then
-			local score = Map.GetPlotDistance(home:GetX(), home:GetY(), x, y) + 2 * d + 2 * Hazard(plot)
-			if not best or score < bestScore then best, bestScore = plot, score end
+			local score = walk[i] + 2 * march[i] + 2 * Hazard(plot)
+			if not best or score < bestScore then best, bestScore = i, score end
+			score = Map.GetPlotDistance(home:GetX(), home:GetY(), x, y) + 2 * d + 2 * Hazard(plot)
+			if d <= RALLY_DISTANCE + 2 and (not usual or score < usualScore) then usual, usualScore = i, score end
 		end
 	end
+	if usual and walk[usual] <= walk[best] + RALLY_DETOUR then best = usual end
+	best = best and Map.GetPlotByIndex(best)
 	if not best then return nil end
+	local same = r and r.x == best:GetX() and r.y == best:GetY() and r.tx == target.x and r.ty == target.y
 	m_rally = { x = best:GetX(), y = best:GetY(), tx = target.x, ty = target.y }
-	Log("rally", m_rally)
+	if not same then Log("rally", m_rally) end
+	m_rally.checked, m_rally.closed = Turn(), m_closings
 	return m_rally
 end
 
@@ -1524,6 +1584,7 @@ function UpdatePhase(player)
 	-- Walls shrug off melee units unless a ram is there.
 	local possible = not outlook or outlook.walls <= 0 or rams > 0
 	local waiting, front, committed, soldiers, archers = {}, 0, {}, {}, 0
+	local far, gathering = {}, {}
 	local finish = Try("finishing", function() return Finishing(target, outlook) end) or false
 	if finish ~= m_finish then Log("finish", { on = finish }) end
 	m_finish = finish
@@ -1541,10 +1602,20 @@ function UpdatePhase(player)
 				if Distance(unit, target) <= stage + 1 then staged = staged + 1 end
 			elseif unit:GetDamage() < REFIT and Distance(unit, rally) <= RALLY_RADIUS + 2 then
 				waiting[#waiting + 1] = id
+				gathering[#gathering + 1] = unit
+			elseif unit:GetDamage() < REFIT then
+				far[#far + 1] = id
+				gathering[#gathering + 1] = unit
 			end
 		end
 	end
 	m_committed = committed            -- drops the dead and the wounded
+	-- Safety net: whatever blocks the way, a whole army must not stand around until the end of the game.
+	local stuck = not m_assault and #far > 0 and #gathering >= needed and StoodStill(gathering) >= STUCK_TURNS
+	if stuck then
+		Log("stuck", { waiting = #waiting, far = #far, needed = needed })
+		for _, id in ipairs(far) do waiting[#waiting + 1] = id end
+	end
 	local assault = m_assault
 	local outnumbered = Try("field", function() return UpdateField(target, outlook, soldiers) end)
 	if assault then
@@ -1552,7 +1623,7 @@ function UpdatePhase(player)
 	else
 		-- Archers do as much damage as warriors and take none back: against a real army wait for them,
 		-- but not until the walls are up.
-		local lack = outlook and outlook.defenders >= ARCHERS_FIRST and archers < ARCHERS_FIRST and Turn() < WALLS_BY_TURN
+		local lack = outlook and outlook.defenders >= ARCHERS_FIRST and archers < ARCHERS_FIRST and Turn() < WALLS_BY_TURN and not stuck
 			and not target.minor
 		assault = possible and (finish or #waiting >= needed and not lack)
 	end
@@ -1766,8 +1837,9 @@ end
 -- Walking distance from every land plot to (x, y); known = true: only over explored ground. Our own units on the road are ignored on
 -- purpose: the game's
 -- pathfinder walks around them, which sent units back and forth between two routes every turn.
-function Field(x, y, known)
-	local key = x .. "," .. y .. (known and " known" or "")
+-- known: over explored land only. war: as if we were at war with the owner of that plot already.
+function Field(x, y, known, war)
+	local key = x .. "," .. y .. (known and " known" or "") .. (war and " war" or "")
 	if m_fields[key] then return m_fields[key] end
 	local vis = PlayersVisibility[Me()]
 	local mine, foreign = OccupiedPlots()
@@ -1777,7 +1849,7 @@ function Field(x, y, known)
 		if not vis:IsRevealed(px, py) then return not known and 3 or nil end
 		if plot:IsWater() or plot:IsImpassable() then return nil end
 		local c = math.max(1, plot:GetMovementCost() or 1)
-		if IsForeign(plot) and not AtWarWith(plot:GetOwner()) then
+		if IsForeign(plot) and not AtWarWith(plot:GetOwner()) and not (war and plot:GetOwner() == goalOwner) then
 			if m_closed[plot:GetOwner()] and plot:GetOwner() ~= goalOwner then return nil end
 			c = c + 20                 -- borders may be closed
 		end
@@ -1934,7 +2006,7 @@ function PlanStep(unit, name, x, y, city, keep)
 			if mine[key] then why = "queue"
 			elseif not foreign[key] and not reach[n:GetIndex()] and IsForeign(n) and not AtWarWith(owner)
 				and not m_closed[owner] and next(reach) and IsFresh(unit) then
-				m_closed[owner], m_fields = true, {}
+				m_closed[owner], m_fields, m_closings = true, {}, m_closings + 1
 				Log("closed_border", { player = owner, at = key })
 			end
 		end
