@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 38
+local VERSION = 39
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -53,6 +53,9 @@ WAIT_FOR_ENGINES = 8         -- turns an army that is big enough waits for somet
 MIN_BREAKERS = 3
 GROW_PATIENCE = 2            -- PATIENCE after a growth phase: waiting on in front of a city only helps the city (simulator: 20% -> 32%)
 SWAPS = true                 -- units trade places in a narrow road
+ENGINES_PASS = true          -- and engines go past everybody else while walls stand
+GROW_ENGINES = 5             -- of them after a growth phase: walls are high by then (simulator: no worse than 3, at times better)
+GROW_MAX_ARMY = 18           -- no more soldiers than this: v38 had 28 in a road for ten, and lost 18 gold a turn
 INCOME_WANTED = 12           -- gold per turn; below it, cities with a library build a commercial hub before more soldiers
 HUBS = 2                     -- so many of them
 UPKEEP = 3                   -- gold per turn a soldier now in production will cost
@@ -1229,6 +1232,7 @@ function WantsSiege(player, outlook)
 			if (row.Bombard or 0) > 0 and city:GetBuildQueue():GetCurrentProductionTypeHash() == row.Hash then n = n + 1 end
 		end
 	end
+	if m_grew then return n < GROW_ENGINES end
 	return n < SIEGE_ENGINES + (outlook.defence >= STRONG_CITY and 2 or 0)
 end
 function BestSiege(can)
@@ -1602,7 +1606,7 @@ function PlanProduction(player, queue, city)
 		-- Walls and nothing to break them with: that comes first, or the soldiers there wait for ever.
 		local engine = CountRams(player) == 0 and WantsSiege(player, outlook) and BestSiege(can)
 		if engine then return engine, "unit" end
-		civil = IsBroke(player) or CountArmy(player) >= math.max(MAX_ARMY, (outlook and outlook.needed or 0) + 2 * WAVE_UNITS)
+		civil = IsBroke(player) or CountArmy(player) >= math.min(GROW_MAX_ARMY, math.max(MAX_ARMY, (outlook and outlook.needed or 0) + 2 * WAVE_UNITS))
 	end
 	if city and (IsGrowing() or civil) then
 		local plan = Try("plan_growth", function()
@@ -2905,16 +2909,26 @@ end
 -- for an archer that has nothing to shoot at. Both need the movement for it; the game says whether they have.
 function PlanSwap(unit, spot)
 	local op = UnitOperationTypes.SWAP_UNITS
-	if not op or not SWAPS or m_swapped[unit:GetID()] or m_healing[unit:GetID()] or not IsArmy(unit) then return nil end
+	-- Poland v38 besieged a capital for 46 turns; three bombards stood five to seven plots away the whole time, behind pikes
+	-- and knights who can do nothing about walls.
+	local passes = ENGINES_PASS and IsSiege(unit) and m_assault
+	if not op or not SWAPS or m_swapped[unit:GetID()] and not passes or m_healing[unit:GetID()] or not IsArmy(unit) then return nil end
 	local field = Field(spot.x, spot.y)
 	local here = field[Map.GetPlot(unit:GetX(), unit:GetY()):GetIndex()]
 	if not here then return nil end
+	if passes then
+		local target = FindTarget()
+		local outlook = target and CityOutlook(target)
+		passes = outlook ~= nil and outlook.walls > 0
+		if not passes and m_swapped[unit:GetID()] then return nil end
+	end
 	local best, bestScore
 	for _, u in Players[Me()]:GetUnits():Members() do
 		local x, y = u:GetX(), u:GetY()
 		if u:GetID() ~= unit:GetID() and IsArmy(u) and not m_swapped[u:GetID()] and u:GetMovesRemaining() > 0 and Distance(unit, { x = x, y = y }) == 1 then
 			local there = field[Map.GetPlot(x, y):GetIndex()]
-			local score = m_healing[u:GetID()] and 100 + u:GetDamage() or m_assault and not IsRanged(unit) and IsRanged(u) and 50 or nil
+			local score = m_healing[u:GetID()] and 100 + u:GetDamage() or passes and not IsSiege(u) and 60 + (IsRanged(u) and 0 or 10)
+				or m_assault and not IsRanged(unit) and IsRanged(u) and not (ENGINES_PASS and IsSiege(u)) and 50 or nil
 			if score and there and there < here and (not best or score > bestScore)
 				and (#Enemies() == 0 or Survives(unit, x, y, 100 - unit:GetDamage())) then
 				local p = { [UnitOperationTypes.PARAM_X] = x, [UnitOperationTypes.PARAM_Y] = y }

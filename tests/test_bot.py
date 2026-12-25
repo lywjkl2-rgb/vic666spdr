@@ -2167,3 +2167,52 @@ def test_engines_for_a_city_last_seen_without_walls(civ, seen, wants):
     marching(civ)
     civ.execute(f"X = WantsSiege(Players[0], {{ walls = 0, defence = 30, seen = {str(seen).lower()} }})")
     assert civ.eval("X") == wants
+
+
+@pytest.mark.parametrize("walls, swaps", [(50, True), (0, False)])
+def test_engines_go_past_idle_soldiers_while_walls_stand(civ, walls, swaps):
+    marching(civ, 0)
+    civ.execute('AddUnit(60, "UNIT_ARCHER", 5, 6); AddUnit(61, "UNIT_WARRIOR", 6, 7)')
+    civ.execute(f"""
+        CityOutlook = function() return {{ walls = {walls}, defence = 1, needed = 1, defenders = 0 }} end
+        IsSiege = function(u) return u:GetID() == 60 end
+        CanBreach, Firepower = function() return true end, function() return 99 end
+        ASSAULT_UNITS, GROW_PATIENCE = 1, 0; Queued = function() return true end
+        FindRally = function() return {{ x = 5, y = 7 }} end
+        UpdatePhase(Players[0])
+    """)
+    assert [e["assault"] for e in events(civ) if e["ev"] == "phase"] == [True]
+    civ.execute(NARROW)
+    civ.execute("PLAN = Swap(BACK, { x = 12, y = 12 })")
+    assert (civ.eval("PLAN and PLAN.op") == "swap") == swaps
+
+
+def test_enough_soldiers_is_enough(civ):
+    marching(civ, 0)
+    civ.execute("""
+        WantsSettler, WantsBuilder, WantsTrader = function() return false end, function() return false end, function() return false end
+        WantsSiege = function() return false end
+        CityOutlook = function() return { walls = 50, defence = 80, needed = 18, defenders = 4 } end
+        CountArmy = function() return ARMY end
+        ARMY = 19
+    """)
+    assert not plan(civ).startswith("UNIT")
+    civ.execute("ARMY = 12")
+    assert plan(civ).startswith("UNIT")
+
+
+def test_five_engines_after_a_growth_phase(civ):
+    marching(civ, 0)
+    civ.execute("IsSiege = function() return true end; O = { walls = 50, defence = 30 }")
+    n = civ.eval("CountArmy(Players[0])")
+    for i in range(4 - n):
+        civ.execute(f'AddUnit({70 + i}, "UNIT_ARCHER", {i}, 3)')
+    civ.execute("""
+        local real = Players[0]:GetUnits()
+        N = 4
+        P = { GetCities = function() return Players[0]:GetCities() end, GetUnits = function() return { Members = function()
+            local i = 0; return function() i = i + 1; if i <= N then return i, {} end end end } end }
+    """)
+    assert civ.eval("WantsSiege(P, O)")
+    civ.execute("N = 5")
+    assert not civ.eval("WantsSiege(P, O)")

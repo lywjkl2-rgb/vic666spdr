@@ -127,7 +127,7 @@ end
 local function cityStrength(c)
 	local inside = occupant(plotAt(c.x, c.y))
 	local s = math.max(bestMelee(c.side) - 10, inside and inside.side == c.side and inside.info.Combat or 0) + 3
-	return s + (c.walls > 0 and 3 or 0) + (c.side == 1 and S.bonus or 0)
+	return s + (c.walls > 0 and 3 or 0) + (c.side == 1 and S.bonus + (S.fortress or 0) or 0)
 end
 local function strength(u, attacking)
 	local s = u.info.Combat - u.damage / 10 + (u.level - 1) * 5
