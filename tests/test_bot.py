@@ -2281,3 +2281,79 @@ def test_engines_still_swap_when_the_city_has_just_gone(civ):
     civ.execute(NARROW)
     civ.execute("PLAN = Swap(BACK, { x = 12, y = 12 })")
     assert civ.eval("PLAN and PLAN.op") == "swap"
+
+
+HOLY = """
+    GameInfo.Units.UNIT_MISSIONARY = { UnitType = "UNIT_MISSIONARY", ReligiousStrength = 100, Combat = 0 }
+    GameInfo.UnitCommands = { UNITCOMMAND_CONDEMN_HERETIC = { Hash = 7001 } }
+    W.theirFaith = 3; WAR = false
+    AtWarWith = function(id) return WAR and id == 1 end
+    PlayersVisibility[0].IsVisible = function() return true end
+    FOLLOWS = {}
+    function Cities(n)
+        local real = Players[0]:GetCities()
+        local list = {}
+        for i = 1, n do
+            list[i] = setmetatable({ GetReligion = function() return { GetMajorityReligion = function() return FOLLOWS[i] or -1 end } end }, { __index = CITIES[1] })
+        end
+        Players[0].GetCities = function() return { Members = function() return ipairs(list) end } end
+    end
+"""
+
+
+def holy(civ, soldiers, cities, converted, preacher=None):
+    growing(civ, soldiers)
+    civ.execute("AddEnemy(18, 18)")
+    civ.execute(HOLY)
+    civ.execute(f"Cities({cities}); for i = 1, {converted} do FOLLOWS[i] = 3 end")
+    if preacher:
+        civ.execute(f'AddEnemyUnit({preacher[0]}, {preacher[1]}, "UNIT_MISSIONARY")')
+
+
+@pytest.mark.parametrize("soldiers, converted, preacher, war", [
+    (5, 0, None, False), (5, 1, None, True), (5, 0, (8, 5), True), (5, 0, (17, 17), False),
+    (1, 1, None, False),            # too few, and nothing is lost yet
+    (1, 2, None, True),             # one more city and the game is lost
+])
+def test_war_on_a_rival_religion(civ, soldiers, converted, preacher, war):
+    # Poland v41: a religious victory on turn 78, three of five cities converted.
+    holy(civ, soldiers, 5, converted, preacher)
+    civ.execute("PLAN = PlanWar(Players[0])")
+    assert civ.eval("PLAN and PLAN.player") == (1 if war else None)
+    assert [e["converted"] for e in events(civ) if e["ev"] == "faith"][-1] == converted
+    civ.execute("WAR = true; PLAN = PlanWar(Players[0])")
+    assert civ.eval("PLAN") is None
+
+
+def test_no_war_over_our_own_religion(civ):
+    holy(civ, 5, 5, 3)
+    civ.execute("W.theirFaith = nil; W.ownFaith = 3; PLAN = PlanWar(Players[0])")
+    assert civ.eval("PLAN") is None
+
+
+def test_soldiers_walk_onto_missionaries_and_condemn_them(civ):
+    holy(civ, 0, 1, 0, (6, 5))
+    civ.execute('AddUnit(60, "UNIT_WARRIOR", 5, 5); U = Players[0]:GetUnits():FindID(60)')
+    civ.execute("PLAN = PlanHeretic(U)")
+    assert civ.eval("PLAN") is None                     # at peace they are out of reach
+    civ.execute("WAR = true; PLAN = PlanHeretic(U)")
+    assert (civ.eval("PLAN.name"), civ.eval("PLAN.x"), civ.eval("PLAN.y")) == ("heretic", 6, 5)
+    civ.execute("""
+        U.x, U.y = 6, 5
+        local hash = GameInfo.UnitCommands.UNITCOMMAND_CONDEMN_HERETIC.Hash
+        UnitManager.CanStartCommand = function(_, c) return c == hash end
+        PLAN = PlanUnit(U, 0); HASH = hash
+    """)
+    assert civ.eval("PLAN.name") == "condemn" and civ.eval("PLAN.command == HASH")
+
+
+def test_two_soldiers_are_enough_for_one_missionary(civ):
+    # The warrior the city made at the start stands at (8,5), next to the missionary.
+    holy(civ, 0, 1, 0, (9, 5))
+    civ.execute("""
+        WAR = true
+        AddUnit(61, "UNIT_WARRIOR", 7, 5); AddUnit(62, "UNIT_WARRIOR", 5, 5)
+        A, B = PlanHeretic(Players[0]:GetUnits():FindID(61)), PlanHeretic(Players[0]:GetUnits():FindID(62))
+    """)
+    assert civ.eval("A and A.name") == "heretic"
+    assert civ.eval("B") is None

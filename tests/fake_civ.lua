@@ -96,6 +96,7 @@ local function addCity(x, y)
 	function c:GetAssignedGovernor() return W.governed and W.governed[self.id] or nil end
 	function c:GetCulturalIdentity() return { GetLoyalty = function() return W.loyalty and W.loyalty[c.id] or 100 end,
 		GetLoyaltyPerTurn = function() return W.loyalty and W.loyalty[c.id] and -5 or 0 end } end
+	function c:GetReligion() return { GetMajorityReligion = function() return -1 end } end
 	function c:GetPopulation() return c.people or 3 end
 	function c:GetName() return "CITY" .. self.id end
 	function c:GetBuildQueue() return { GetCurrentProductionTypeHash = function() return c.prod end, CanProduce = function() return true end } end
@@ -133,7 +134,7 @@ function P:GetCulture() return { GetProgressingCivic = function() return W.civic
 	RequestChangeGovernment = function(_, hash) REQUESTS[#REQUESTS + 1] = "government"; W.gov = hash - 1001 end } end
 function P:GetGovernors() return { CanAppoint = function() return W.titles > 0 end, HasGovernor = function() return W.idle end,
 	GetGovernor = function() return { GetAssignedCity = function() return W.governed and CITIES[1] or nil end } end } end
-function P:GetReligion() return { CanCreatePantheon = function() return W.pantheon end } end
+function P:GetReligion() return { CanCreatePantheon = function() return W.pantheon end, GetReligionTypeCreated = function() return W.ownFaith or -1 end } end
 function P:IsMajor() return true end
 function P:GetDiplomacy() return { IsAtWarWith = function(_, id) return id == 1 and W.war or id == 2 and W.war2 end } end
 Players = { [0] = P }
@@ -162,6 +163,7 @@ function AddEnemy(x, y)
 			GetDamage = function(_, kind) return kind == 1 and 0 or 100 - W.cityHP end }
 	end } end
 	function e:GetCities() return members(ENEMY_CITIES) end
+	function e:GetReligion() return { GetReligionTypeCreated = function() return W.theirFaith or -1 end } end
 	function e:GetUnits() return members(ENEMY_UNITS) end
 	Players[1] = e
 	ALIVE = { P, e }

@@ -281,6 +281,7 @@ local function makeCity(side, x, y)
 	function c:GetDistrictID() return 7 end
 	function c:GetAssignedGovernor() end
 	function c:GetPopulation() return 4 end
+	function c:GetReligion() return { GetMajorityReligion = function() return -1 end } end
 	function c:GetCulturalIdentity() return { GetLoyalty = function() return 100 end, GetLoyaltyPerTurn = function() return 0 end } end
 	local queue = { GetCurrentProductionTypeHash = function() return c.prod end,
 		CanProduce = function(_, hash)
@@ -349,7 +350,7 @@ function base:GetUnits() return members(units[0]) end
 function base:GetTreasury() return { GetGoldBalance = function() return S.gold end } end
 function base:GetDistricts() return cities[0].districts end
 function base:GetDiplomacy() return { IsAtWarWith = function(_, id) return id == 1 and S.war or false end } end
-Players[1] = { GetID = function() return 1 end, IsMajor = function() return true end, GetInfluence = function() return { GetSuzerain = function() return -1 end } end,
+Players[1] = { GetID = function() return 1 end, IsMajor = function() return true end, GetReligion = function() return { GetReligionTypeCreated = function() return -1 end } end, GetInfluence = function() return { GetSuzerain = function() return -1 end } end,
 	GetCities = function() return members({ cities[1] }) end, GetUnits = function() return members(units[1]) end,
 	GetDistricts = function() return cities[1].districts end }
 ALIVE = { Players[0], Players[1] }

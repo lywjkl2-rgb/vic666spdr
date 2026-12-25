@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 41
+local VERSION = 42
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -126,6 +126,10 @@ COVER = 0.19                 -- each friend next to it draws off this much of th
 HEALED = 33                  -- damage down to which a unit rests once it has pulled out
 VETERAN = 8                 -- health a unit keeps in reserve per promotion: four of them give two attacks a turn
 PROMOTE_AT = 30              -- damage from which to take a waiting promotion: it also heals 50
+FAITH_NEAR = 6               -- a rival's missionary this near to one of our cities means war
+FAITH_ARMY = 3               -- with at least this many soldiers, unless the next city lost loses the game
+HERETIC_DISTANCE = 8         -- soldiers this near go after it, HUNTERS of them; those in an attack only from next to it
+HUNTERS = 2
 ARCHERS_FIRST = 2            -- have this many before attacking a capital with an army around it
 TRADER = 60                  -- worth of plundering a trade route
 QUICK_TURNS = 2.8              -- a city without walls that falls this fast is taken at once, their army or not
@@ -206,7 +210,7 @@ local TEXT = {
 	tick = "모드", advise = "추천", found_city = "도시 건설", research = "연구", civic = "제도",
 	production = "생산", policy = "정책", move = "이동", end_turn = "턴 종료",
 	war = "전쟁", attack = "공격", hunt = "적 유닛 정리", advance = "전진", muster = "집결", retreat = "후퇴", pillage = "약탈", forage = "약탈하러 이동",
-	explore = "탐험", trade = "교역로 개설", make_room = "자리 비우기", evade = "재해 피하기", flee = "도주", rob = "교역로로 이동", plunder = "교역로 약탈", improve = "시설 건설", build_move = "건설하러 이동", repair = "시설 수리", great = "위인 사용", great_move = "위인 이동", capture = "민간 유닛 포획", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
+	explore = "탐험", trade = "교역로 개설", make_room = "자리 비우기", evade = "재해 피하기", flee = "도주", rob = "교역로로 이동", plunder = "교역로 약탈", improve = "시설 건설", build_move = "건설하러 이동", repair = "시설 수리", great = "위인 사용", great_move = "위인 이동", capture = "민간 유닛 포획", heretic = "선교사 추격", condemn = "이단 심판", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
 }
 
 local OFF, ADVISE, AUTO = "OFF", "ADVISE", "AUTO"
@@ -232,6 +236,7 @@ local m_still = { turn = 0, n = 0, at = {} }   -- how long the gathering army ha
 local m_stall = {}                 -- { key, health, since }: how long the attack has not hurt the city
 local m_refused = {}               -- "city:item" -> turn until which not to ask for it again
 local m_swapped = {}               -- units that have traded places this turn
+local m_faithLogged = nil          -- the last report on the religions of our cities
 local m_waitLogged = 0             -- turn of the last report on the army that gathers
 local m_choice = nil              -- the choice already reported this turn
 local m_grew = false               -- this game began with a growth phase
@@ -2334,9 +2339,104 @@ function UpdatePhase(player)
 	WatchStall(target, outlook)
 end
 
+-- Missionaries and apostles in sight of a major rival.
+function Preachers(war)
+	local list = {}
+	for _, p in ipairs(PlayerManager.GetAlive()) do
+		if p:GetID() ~= Me() and p:IsMajor() and (not war or AtWarWith(p:GetID())) then
+			for _, u in p:GetUnits():Members() do
+				local at = { x = u:GetX(), y = u:GetY(), player = p:GetID(), id = u:GetID(), distance = 1e9 }
+				if (UnitInfo(u).ReligiousStrength or 0) > 0 and PlayersVisibility[Me()]:IsVisible(at.x, at.y) then
+					for _, city in Players[Me()]:GetCities():Members() do
+						at.distance = math.min(at.distance, Map.GetPlotDistance(city:GetX(), city:GetY(), at.x, at.y))
+					end
+					list[#list + 1] = at
+				end
+			end
+		end
+	end
+	return list
+end
+
+-- How many of our cities follow the religion of a rival, and whose it is.
+function RivalFaith()
+	local owners, count, cities, rivals = {}, {}, 0, {}
+	for _, p in ipairs(PlayerManager.GetAlive()) do
+		local own = p:IsMajor() and Try("religion_created", function() return p:GetReligion():GetReligionTypeCreated() end)
+		if own and own > 0 then owners[own] = p:GetID() end
+		if p:IsMajor() and p:GetID() ~= Me() then rivals[#rivals + 1] = p:GetID() end
+	end
+	local best
+	for _, city in Players[Me()]:GetCities():Members() do
+		cities = cities + 1
+		local faith = Try("city_religion", function() return city:GetReligion():GetMajorityReligion() end)
+		local owner = faith and faith > 0 and (owners[faith] or #rivals == 1 and rivals[1])      -- 0 is a pantheon
+		if owner and owner ~= Me() then
+			count[owner] = (count[owner] or 0) + 1
+			if not best or count[owner] > count[best] then best = owner end
+		end
+	end
+	return best, best and count[best] or 0, cities
+end
+
+-- Poland v41 lost to a religious victory on turn 78: more than half of our five cities had been converted, and nobody looked.
+-- Without a religion of our own the answer is war, since only then may soldiers condemn missionaries.
+function FaithWar(player)
+	local owner, converted, cities = RivalFaith()
+	local near
+	local preachers = Preachers()
+	for _, p in ipairs(preachers) do if p.distance <= FAITH_NEAR and (not near or p.distance < near.distance) then near = p end end
+	local report = converted .. "/" .. cities .. ":" .. #preachers .. ":" .. (near and near.distance or "")
+	if report ~= m_faithLogged then
+		m_faithLogged = report
+		Log("faith", { converted = converted, cities = cities, player = owner, preachers = #preachers, near = near and near.distance,
+			at = near and near.x .. "," .. near.y })
+	end
+	local foe = converted > 0 and owner or near and near.player
+	if not foe or AtWarWith(foe) then return nil end
+	-- A religion wins with more than half of the cities.
+	if CountArmy(player) >= FAITH_ARMY or 2 * (converted + 1) > cities and converted > 0 then return { player = foe, faith = true } end
+end
+
 function PlanWar(player)
 	local target = FindTarget()
+	local faith = Try("faith_war", function() return FaithWar(player) end)
 	if m_assault and target and not AtWarWith(target.player) then return target end
+	return faith
+end
+
+-- Soldiers share a plot with missionaries and remove them there, as long as they have movement left.
+function PlanHeretic(unit)
+	local row = GameInfo.UnitCommands and GameInfo.UnitCommands["UNITCOMMAND_CONDEMN_HERETIC"]
+	if not row then return nil end
+	if UnitManager.CanStartCommand(unit, row.Hash, false, true) then
+		Log("condemn", { id = unit:GetID(), x = unit:GetX(), y = unit:GetY() })
+		return { name = "condemn", command = row.Hash }
+	end
+	if unit:GetDamage() >= HURT or m_healing[unit:GetID()] then return nil end
+	local reach = {}
+	for _, id in pairs(UnitManager.GetReachableMovement(unit) or {}) do reach[id] = true end
+	local mine = OccupiedPlots()
+	local best, bestDistance
+	for _, p in ipairs(Preachers(true)) do
+		local d = Distance(unit, p)
+		local limit = m_assault and m_committed[unit:GetID()] and 1 or HERETIC_DISTANCE
+		if d > 0 and d <= limit and (d <= 2 or p.distance <= FAITH_NEAR + 2) and (not best or d < bestDistance) then
+			local closer = 0
+			for _, u in Players[Me()]:GetUnits():Members() do
+				if u:GetID() ~= unit:GetID() and IsArmy(u) and u:GetDamage() < HURT and Distance(u, p) < d then closer = closer + 1 end
+			end
+			if closer < HUNTERS then best, bestDistance = p, d end
+		end
+	end
+	if not best then return nil end
+	local key = best.x .. "," .. best.y
+	if reach[Map.GetPlot(best.x, best.y):GetIndex()] and not mine[key] and not m_badPlots[key]
+		and Survives(unit, best.x, best.y, 100 - unit:GetDamage()) then
+		local plan = PlanMove(unit, "heretic", best.x, best.y)
+		if plan then return plan end
+	end
+	return bestDistance > 1 and PlanStep(unit, "heretic", best.x, best.y) or nil
 end
 
 function DoWar(player)
@@ -2369,7 +2469,7 @@ function DoWar(player)
 		DiplomacyManager.RequestSession(Me(), target.player, "DECLARE_SURPRISE_WAR")
 	end
 	if ask.n == MAX_ATTEMPTS then m_problem = "전쟁 선포가 적용되지 않음" end
-	Log("war", { on = target.player, try = ask.n })
+	Log("war", { on = target.player, try = ask.n, faith = target.faith })
 	return true
 end
 
@@ -3374,7 +3474,8 @@ function PlanUnit(unit, tries)
 			local plan = Try("plan_ram", function() return PlanRam(unit) end)
 			if plan then return plan end
 		elseif (info.Combat or 0) > 0 then
-			local plan = IsArmy(unit) and (PlanAction(unit) or PlanCampaign(unit)) or nil
+			local plan = Try("plan_heretic", function() return PlanHeretic(unit) end)
+				or IsArmy(unit) and (PlanAction(unit) or PlanCampaign(unit)) or nil
 			if not plan and (not IsArmy(unit) or Explores(unit)) then plan = PlanExplore(unit) end
 			plan = plan or Try("make_room", function() return PlanMakeRoom(unit) end)
 			if plan then return plan end
@@ -3549,7 +3650,8 @@ function LogApis()
 		Influence = function() return player:GetInfluence() end, Eras = function() return Game.GetEras() end,
 		Culture = function() return player:GetCulture(), "Gover" end, Destroy = function() return CityDestroyDirectives end,
 		Diplomacy = function() return DiplomacyManager end, Recruit = function() return PlayerOperations, "GREAT" end,
-		CityOperations = function() return CityOperationTypes end, Commands = function() return UnitCommandTypes, "GREAT" end,
+		CityOperations = function() return CityOperationTypes end, Commands = function() return UnitCommandTypes, "GREAT" end, Heretic = function() return UnitCommandTypes, "HERETIC" end,
+		CityReligion = function() for _, city in player:GetCities():Members() do return city:GetReligion() end end, Religion = function() return player:GetReligion() end,
 		Plot = function() return Map.GetPlotByIndex(0) end, WorldCongress = function() return Game.GetWorldCongress() end }) do
 		local ok, object, pattern = pcall(get)
 		if ok then LogApi(name, object, pattern) end
