@@ -1800,7 +1800,7 @@ def test_a_refused_item_does_not_hold_up_the_city(civ):
 
 @pytest.mark.parametrize("turn, soldier", [(40, False), (62, True)])
 def test_soldiers_come_first_when_the_march_is_near(civ, turn, soldier):
-    growing(civ, 8)
+    growing(civ, 6)
     civ.execute(f"""WantsSettler, WantsBuilder = function() return false end, function() return false end
         W.turn = {turn}""")
     assert plan(civ).startswith("UNIT") == soldier
@@ -1821,3 +1821,115 @@ def test_a_new_city_leaves_builders_to_the_others(civ):
     assert plan(civ) == "BUILDING_MONUMENT"
     civ.execute("CITIES[1].people = 3")
     assert plan(civ) == "UNIT_BUILDER"
+
+
+BROKE = """
+    Players[0].GetTreasury = function() return { GetGoldBalance = function() return 0 end, GetGoldYield = function() return 5 end,
+        GetTotalMaintenance = function() return 15 end } end
+"""
+
+
+def marching(civ, soldiers=5):
+    """The growth phase is over; the capital at (18,18) lies behind a lesser city at (12,12)."""
+    growing(civ, soldiers)
+    civ.execute("""
+        PlayersVisibility[0].IsRevealed = function() return true end
+        AddEnemy(18, 18)
+        local capital, p = ENEMY_CITIES[1], nil
+        W.lesser = true; AddEnemy(12, 12); W.lesser = nil
+        local first = ENEMY_CITIES[1]
+        first.IsOriginalCapital = function() return false end
+        capital.IsOriginalCapital = function() return true end
+        ENEMY_CITIES[1], ENEMY_CITIES[2] = first, capital
+        GROW_UNTIL, RUSH_DISTANCE = 1, 5; Fire('LocalPlayerTurnBegin'); m = FindTarget(); Fire('LocalPlayerTurnBegin')
+    """)
+
+
+def test_no_soldiers_without_money(civ):
+    growing(civ, 2)
+    civ.execute("WantsSettler, WantsBuilder = function() return false end, function() return false end; BUILT.BUILDING_MONUMENT = true")
+    civ.execute("W.turn = 65; GROW_UNTIL = 99")
+    assert plan(civ).startswith("UNIT")
+    civ.execute(BROKE)
+    assert plan(civ) == "DISTRICT_CAMPUS"
+    civ.execute("m_x = PlanPurchase(Players[0])")
+    assert civ.eval("m_x") is None
+
+
+def test_cities_grow_on_during_the_war(civ):
+    marching(civ, 16)
+    civ.execute("WantsSettler, WantsBuilder, WantsSiege = function() return false end, function() return false end, function() return false end")
+    assert not civ.eval("IsGrowing()")
+    assert plan(civ) == "BUILDING_MONUMENT"
+
+
+def test_siege_engines_before_all_else_when_walls_stand(civ):
+    marching(civ, 16)
+    civ.execute("WantsSiege = function() return true end; BestSiege = function() return GameInfo.Units.UNIT_ARCHER end")
+    assert plan(civ) == "UNIT_ARCHER"
+
+
+def test_takes_the_city_in_front_of_the_capital_first(civ):
+    marching(civ)
+    assert (civ.eval("FindTarget().x"), civ.eval("FindTarget().y")) == (12, 12)
+
+
+def test_a_queue_counts_as_gathered(civ):
+    growing(civ)
+    civ.execute("""U = Players[0]:GetUnits():FindID(30); R = { x = U.x + 6, y = U.y }
+        A = Queued(U, R); W.turn = W.turn + 2; B = Queued(U, R); C = Queued(U, { x = U.x + 15, y = U.y })
+        U.x = U.x + 1; D = Queued(U, R)""")
+    assert [civ.eval(v) for v in "ABCD"] == [False, True, False, False]
+
+
+GOVERNORS = """
+    GameInfo.Governors = { { GovernorType = "GOVERNOR_THE_EDUCATOR", Hash = 501, Index = 1 }, { GovernorType = "GOVERNOR_THE_RESOURCE_MANAGER", Hash = 502, Index = 2 } }
+    for _, r in ipairs(GameInfo.Governors) do GameInfo.Governors[r.GovernorType] = r end
+    setmetatable(GameInfo.Governors, { __call = function() local i = 0; return function() i = i + 1; return GameInfo.Governors[i] end end })
+    local list = {}
+    GameInfo.GovernorPromotions = {}
+    for i, n in ipairs({ "GOVERNOR_PROMOTION_EDUCATOR_CONNOISSEUR", "GOVERNOR_PROMOTION_EDUCATOR_RESEARCHER", "GOVERNOR_PROMOTION_EDUCATOR_GRANTS" }) do
+        GameInfo.GovernorPromotions[n] = { GovernorPromotionType = n, Hash = 600 + i, Index = i }
+        list[i] = { GovernorType = "GOVERNOR_THE_EDUCATOR", GovernorPromotion = n }
+    end
+    GameInfo.GovernorPromotionSets = function() local i = 0; return function() i = i + 1; return list[i] end end
+    PlayerOperations.PROMOTE_GOVERNOR, PlayerOperations.PARAM_GOVERNOR_PROMOTION_TYPE = "promote_governor", 88
+    TITLES, HAS, GOT, CITY_HAS = 1, { [501] = true }, {}, false
+    Players[0].GetGovernors = function() return { CanAppoint = function() return TITLES > 0 end, HasGovernor = function(_, h) return HAS[h] or false end,
+        CanEarnPromotion = function(_, g, p) return g == 501 and not GOT[p] end,
+        GetGovernor = function() return { GetAssignedCity = function() return CITIES[1] end } end } end
+    local ask = UI.RequestPlayerOperation
+    UI.RequestPlayerOperation = function(me, op, p)
+        if op == "promote_governor" then
+            REQUESTS[#REQUESTS + 1] = op
+            if not DEAF then GOT[600 + p[88]] = true; TITLES = TITLES - 1 end
+        elseif op == "governor" then REQUESTS[#REQUESTS + 1] = op; HAS[502] = true; TITLES = TITLES - 1
+        else ask(me, op, p) end
+    end
+    for _, c in ipairs(CITIES) do c.GetAssignedGovernor = function() return CITY_HAS and {} or nil end end
+"""
+
+
+def test_titles_promote_the_educator_first(civ):
+    clicks(civ, 2)
+    civ.eval("Run")(2)
+    civ.execute(GOVERNORS + "TITLES = 3; Fire('LocalPlayerTurnBegin')")
+    civ.eval("Run")(12)
+    assert [e["item"].split("_")[-1] for e in events(civ) if e["ev"] == "governor_promotion"] == ["RESEARCHER", "CONNOISSEUR"]
+    assert civ.eval("HAS[502]")          # the third title: somebody new, for a city without a governor
+
+
+def test_no_new_governor_when_every_city_has_one(civ):
+    clicks(civ, 2)
+    civ.eval("Run")(2)
+    civ.execute(GOVERNORS + "GOT[601], GOT[602], CITY_HAS = true, true, true; Fire('LocalPlayerTurnBegin')")
+    civ.eval("Run")(8)
+    assert civ.eval("GOT[603]") and not civ.eval("HAS[502]")
+
+
+def test_a_refused_promotion_does_not_hold_up_the_game(civ):
+    clicks(civ, 2)
+    civ.eval("Run")(2)
+    civ.execute(GOVERNORS + "DEAF = true; Fire('LocalPlayerTurnBegin')")
+    civ.eval("Run")(15)
+    assert civ.eval("HAS[502]")

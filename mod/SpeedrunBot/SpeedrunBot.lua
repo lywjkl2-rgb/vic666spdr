@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 34
+local VERSION = 35
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -46,8 +46,12 @@ GROW_ARM = 60                 -- soldiers before anything but settlers from here
 REFUSED_TRIES = 2             -- an item the city did not accept this often is left out for REFUSED_TURNS
 REFUSED_TURNS = 5
 REFUSED_ITEMS = 6             -- so many in one turn; more, and it is not the items that are wrong
-GROW_UNTIL = 75               -- march by then, whatever has been researched
-GROW_FORCE = 10               -- soldiers to have, with crossbows known, to march earlier
+GROW_UNTIL = 70               -- march by then, whatever has been researched
+BROKE_TURNS = 10              -- gold that is gone sooner than this at the present loss: no more soldiers, earn some first
+QUEUE_RADIUS = 9              -- soldiers held up in a queue this close to the rally point are as good as there
+QUEUE_TURNS = 2               -- after standing still for so long
+FIRST_CITY_GAIN = 4           -- movement points an enemy city must be nearer than the capital to be taken first
+GROW_FORCE = 8               -- soldiers to have, with crossbows known, to march earlier
 SITE_LEAST = 14               -- a city site worth less is not worth a settler (dry plains 16, tundra on a river 10)
 SITE_PLOTS = 7                -- a city lives off its best few plots
 IDLE_GOLD = 150               -- with this much unspent, buy what there is money for instead of saving for the best
@@ -100,6 +104,7 @@ STAGE_TURNS = 2              -- or until nobody new has arrived for this long
 REFIT = 40                   -- damage above which a unit heals at the rally point before the next attack
 WALL_BREAKERS = 5            -- archers (a catapult counts for SIEGE_WORTH) that bring walls down without a ram
 SIEGE_WORTH = 3
+STRONG_CITY = 50             -- defence from which two more are needed
 SIEGE_ENGINES = 3            -- catapults to have against a city with walls
 RAM_NEAR = 6                 -- a ram further from the city than this does not count
 KEEP_HP = 35                 -- no attack that leaves a unit with less: the enemy finishes it off on their turn
@@ -146,8 +151,9 @@ local RIDER_TECH_PRIORITY = { "TECH_MINING", "TECH_THE_WHEEL", "TECH_MASONRY", "
 	-- Then knights, men-at-arms and pikemen, not sailing and astrology.
 	"TECH_STIRRUPS", "TECH_WRITING", "TECH_CURRENCY", "TECH_APPRENTICESHIP", "TECH_MATHEMATICS", "TECH_MILITARY_TACTICS" }
 local GROW_TECHS = { "TECH_MINING", "TECH_POTTERY", "TECH_WRITING", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_BRONZE_WORKING", "TECH_CURRENCY",
-	"TECH_THE_WHEEL", "TECH_IRON_WORKING", "TECH_MASONRY", "TECH_ENGINEERING", "TECH_MACHINERY", "TECH_HORSEBACK_RIDING", "TECH_APPRENTICESHIP",
-	"TECH_STIRRUPS", "TECH_MATHEMATICS", "TECH_EDUCATION", "TECH_MILITARY_TACTICS" }
+	"TECH_THE_WHEEL", "TECH_IRON_WORKING", "TECH_MASONRY", "TECH_ENGINEERING", "TECH_MACHINERY", "TECH_APPRENTICESHIP", "TECH_MATHEMATICS", "TECH_EDUCATION",
+	-- Trebuchets, then bombards: by turn 120 the walls of v34 laughed at crossbows.
+	"TECH_HORSEBACK_RIDING", "TECH_CONSTRUCTION", "TECH_MILITARY_ENGINEERING", "TECH_STIRRUPS", "TECH_MILITARY_TACTICS", "TECH_GUNPOWDER", "TECH_METAL_CASTING" }
 -- Straight to Political Philosophy: Oligarchy gives melee and anti-cavalry units +4 strength.
 local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_FOREIGN_TRADE", "CIVIC_STATE_WORKFORCE",
 	"CIVIC_EARLY_EMPIRE", "CIVIC_POLITICAL_PHILOSOPHY", "CIVIC_MILITARY_TRADITION",
@@ -155,8 +161,10 @@ local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_FOR
 	"CIVIC_GAMES_RECREATION", "CIVIC_MILITARY_TRAINING", "CIVIC_DEFENSIVE_TACTICS", "CIVIC_FEUDALISM", "CIVIC_MERCENARIES" }
 local POLICY_PRIORITY = { "POLICY_URBAN_PLANNING", "POLICY_AGOGE", "POLICY_PROFESSIONAL_ARMY", "POLICY_CONSCRIPTION", "POLICY_DISCIPLINE" }
 local GOVERNMENT_PRIORITY = { "GOVERNMENT_OLIGARCHY", "GOVERNMENT_CLASSICAL_REPUBLIC", "GOVERNMENT_AUTOCRACY" }
-local GOVERNOR_PRIORITY = { "GOVERNOR_THE_RESOURCE_MANAGER", "GOVERNOR_THE_EDUCATOR", "GOVERNOR_THE_DEFENDER",
+local GOVERNOR_PRIORITY = { "GOVERNOR_THE_EDUCATOR", "GOVERNOR_THE_RESOURCE_MANAGER", "GOVERNOR_THE_DEFENDER",
 	"GOVERNOR_THE_BUILDER", "GOVERNOR_THE_MERCHANT", "GOVERNOR_THE_AMBASSADOR", "GOVERNOR_THE_CARDINAL" }
+-- Science for every citizen, then culture; matched against the end of the promotion's name.
+local GOVERNOR_PROMOTIONS = { "RESEARCHER", "CONNOISSEUR" }
 local PANTHEON_PRIORITY = { "BELIEF_GOD_OF_THE_FORGE", "BELIEF_RELIGIOUS_SETTLEMENTS" }
 
 -- What to dedicate a new age to, and which promotion to take first; anything not listed comes last.
@@ -202,6 +210,9 @@ local m_over = false               -- the game has been won or lost
 local m_still = { turn = 0, n = 0, at = {} }   -- how long the gathering army has stood still, and where
 local m_stall = {}                 -- { key, health, since }: how long the attack has not hurt the city
 local m_refused = {}               -- "city:item" -> turn until which not to ask for it again
+local m_grew = false               -- this game began with a growth phase
+local m_standing = {}              -- soldier -> { at = plot, since = turn }
+local m_noPromotion = 0            -- turn until which governors are appointed instead of promoted
 local m_growth = nil               -- nil: undecided, true: growing, false: done with it or never needed
 local m_sites = { value = {}, claim = {} }   -- plot index -> worth as a city site this turn; settler -> plot it is going to
 local m_clues = 0                  -- cities known of the rival whose capital is still hidden
@@ -383,7 +394,7 @@ end
 
 function PlanResearch(player)
 	local techs = player:GetTechs()
-	return PickByPriority(GameInfo.Technologies, IsGrowing() and GROW_TECHS or IsRider() and RIDER_TECH_PRIORITY or TECH_PRIORITY,
+	return PickByPriority(GameInfo.Technologies, m_grew and GROW_TECHS or IsRider() and RIDER_TECH_PRIORITY or TECH_PRIORITY,
 		function(r) return not techs:HasTech(r.Index) and techs:CanResearch(r.Index) end,
 		function(r) return techs:GetResearchCost(r.Index) end)
 end
@@ -609,6 +620,56 @@ function DoPantheon(player)
 end
 
 -- Appoints a new governor. Promoting them is still up to the player.
+-- The next promotion for a governor in office: v34 spent seven titles on seven governors, the last without a city.
+function PlanGovernorPromotion(governors)
+	local first, best
+	for _, name in ipairs(GOVERNOR_PRIORITY) do
+		local row = GameInfo.Governors[name]
+		if row and governors:HasGovernor(row.Hash) then
+			for set in GameInfo.GovernorPromotionSets() do
+				local promotion = set.GovernorType == name and GameInfo.GovernorPromotions[set.GovernorPromotion]
+				if promotion and governors:CanEarnPromotion(row.Hash, promotion.Hash) then
+					for i, want in ipairs(GOVERNOR_PROMOTIONS) do
+						if promotion.GovernorPromotionType:find(want .. "$") and (not first or i < first.rank) then
+							first = { governor = row, promotion = promotion, rank = i }
+						end
+					end
+					if not best then best = { governor = row, promotion = promotion } end
+				end
+			end
+		end
+	end
+	return first, best
+end
+
+function DoGovernorPromotion(player)
+	if Turn() < m_noPromotion then return false end
+	local governors = player:GetGovernors()
+	if not governors:CanAppoint() or not GameInfo.GovernorPromotionSets then return false end
+	LogApi("Governors", governors)
+	LogApi("GovernorOperations", PlayerOperations, "GOVERNOR")
+	local first, best = PlanGovernorPromotion(governors)
+	local free = false          -- a city without a governor, for a new one
+	for _, city in player:GetCities():Members() do free = free or not city:GetAssignedGovernor() end
+	local plan = first or not free and best
+	if not plan then return false end
+	local may, ask = MayAsk("governor_promotion")
+	if not may then
+		if ask == nil and m_asked.governor_promotion.n >= MAX_ATTEMPTS and m_clock - m_asked.governor_promotion.at >= RETRY_SECONDS then
+			m_noPromotion = Turn() + 10         -- not accepted: spend the title on somebody new
+			m_asked.governor_promotion.done = true
+			return false
+		end
+		return true
+	end
+	if ask.what ~= plan.promotion.Hash then ask.what, ask.n = plan.promotion.Hash, 1 end
+	local key = ask.n % 2 == 1 and "Index" or "Hash"
+	UI.RequestPlayerOperation(Me(), PlayerOperations.PROMOTE_GOVERNOR, { [PlayerOperations.PARAM_GOVERNOR_TYPE] = plan.governor[key],
+		[PlayerOperations.PARAM_GOVERNOR_PROMOTION_TYPE] = plan.promotion[key] })
+	Log("governor_promotion", { item = plan.promotion.GovernorPromotionType, try = ask.n })
+	return true
+end
+
 function PlanGovernor(player)
 	local governors = player:GetGovernors()
 	if not governors:CanAppoint() then return nil end
@@ -779,6 +840,27 @@ function Begun(goal)
 	end
 end
 
+-- After growing: the first city on the way there. v34 aimed at the capital behind it, stood in a neck of land in front of
+-- Chicago from turn 96 to 123, under its fire, and attacked neither.
+function FirstCity(goal, outlook)
+	if not goal or not goal.city or goal.minor then return nil end
+	local home = HomePlot():GetIndex()
+	local limit = Field(goal.x, goal.y, false, true)[home]
+	if not limit then return nil end
+	local best, bestWalk
+	for _, city in Players[goal.player]:GetCities():Members() do
+		local x, y = city:GetX(), city:GetY()
+		local t = (x ~= goal.x or y ~= goal.y) and AsTarget(Players[goal.player], x, y, city)
+		local o = t and CityOutlook(t)
+		local walk = o and Field(x, y, false, true)[home]
+		if walk and walk + FIRST_CITY_GAIN <= limit and t.sure then
+			if m_target == x .. "," .. y then return t end      -- finish what we started
+			if (not outlook or o.needed <= outlook.needed + FIRST_CITY_GAIN) and (not best or walk < bestWalk) then best, bestWalk = t, walk end
+		end
+	end
+	return best
+end
+
 function FindStep(goal)
 	local outlook = goal and CityOutlook(goal)
 	local walled = outlook and outlook.walls > 0 and not CanBreach(Players[Me()])
@@ -786,6 +868,10 @@ function FindStep(goal)
 	if m_assault and goal and m_target == goal.x .. "," .. goal.y and not walled then return nil end
 	local begun = Try("begun", function() return Begun(goal) end)
 	if begun then return begun end
+	if m_grew then
+		local first = Try("first_city", function() return FirstCity(goal, outlook) end)
+		if first then return first end
+	end
 	local atWar = goal and AtWarWith(goal.player)
 	local ram = outlook and outlook.walls > 0 and not walled   -- even with a ram, an open city nearby is quicker
 	local hard = outlook and (outlook.walls > 0 or outlook.needed >= HARD)
@@ -846,11 +932,11 @@ function UpdateGrowth(goal)
 	local near = goal and goal.capital and goal.sure and goal.distance <= RUSH_DISTANCE
 	local was, why = m_growth, nil
 	if m_growth == nil then
-		if Turn() >= GROW_TURN and not near and not m_assault then m_growth, why = true, "far" end
+		if Turn() >= GROW_TURN and not near and not m_assault then m_growth, m_grew, why = true, true, "far" end
 	elseif m_growth then
 		local player = Players[Me()]
 		local crossbows = GameInfo.Technologies["TECH_MACHINERY"]
-		if near and Turn() < RUSH_KNOWN_BY then m_growth, why = false, "near"
+		if near and Turn() < RUSH_KNOWN_BY then m_growth, m_grew, why = false, false, "near"
 		elseif Turn() >= GROW_UNTIL then m_growth, why = false, "time"
 		elseif crossbows and player:GetTechs():HasTech(crossbows.Index) and CountArmy(player) >= GROW_FORCE then m_growth, why = false, "strong" end
 	end
@@ -987,6 +1073,12 @@ function WantsRanged(player)
 	return FindTarget() ~= nil and army - ranged >= RAM_PARTY and ranged < RANGED_SHARE * army
 end
 
+-- v34 lost 10 gold a turn with an empty treasury from turn 95 on and went on training soldiers, who disbanded.
+function IsBroke(player)
+	local income = Income(player)
+	return income ~= nil and income < 0 and player:GetTreasury():GetGoldBalance() < -BROKE_TURNS * income
+end
+
 function WantsSiege(player, outlook)
 	if not outlook or outlook.walls <= 0 then return false end
 	local n = 0
@@ -996,7 +1088,7 @@ function WantsSiege(player, outlook)
 			if (row.Bombard or 0) > 0 and city:GetBuildQueue():GetCurrentProductionTypeHash() == row.Hash then n = n + 1 end
 		end
 	end
-	return n < SIEGE_ENGINES
+	return n < SIEGE_ENGINES + (outlook.defence >= STRONG_CITY and 2 or 0)
 end
 function BestSiege(can)
 	local best
@@ -1099,6 +1191,7 @@ end
 
 -- Gold buys a settler while we want cities, otherwise the best unit: { city, row, params }, or nil.
 function PlanPurchase(player)
+	if m_grew and IsBroke(player) then return nil end
 	local target = FindTarget()
 	local settle = not target and WantsSettler(player)
 	local outlook = target and CityOutlook(target)
@@ -1258,10 +1351,11 @@ function CanStart(player, queue, city, row)
 end
 
 -- Growing: cities, a campus with its library in each, one encampment with barracks for a Great General, then soldiers.
-function PlanGrowth(player, queue, city)
+function PlanGrowth(player, queue, city, civil)
 	local function can(row) return CanStart(player, queue, city, row) end
-	local army, cities = CountArmy(player), CountCities(player)
-	local function soldier()
+	local army, cities, broke = CountArmy(player), CountCities(player), IsBroke(player)
+	local function soldier(must)
+		if (civil or broke) and not must then return nil end
 		local ranged = 0
 		for _, unit in player:GetUnits():Members() do if IsArmy(unit) and IsRanged(unit) then ranged = ranged + 1 end end
 		return 2 * ranged < army and BestRanged(can) or BestMilitary(can)
@@ -1278,7 +1372,7 @@ function PlanGrowth(player, queue, city)
 			if plot then return row, "district", plot end
 		end
 	end
-	local best = InDanger(city:GetX(), city:GetY()) and soldier()
+	local best = InDanger(city:GetX(), city:GetY()) and soldier(true)
 	if best then return best, "unit" end
 	local mend, kind = Try("city_repair", function()
 		local row, what = PlanCityRepair(city, can)
@@ -1301,6 +1395,13 @@ function PlanGrowth(player, queue, city)
 	best = building("BUILDING_MONUMENT")
 	if best then return best, "building" end
 	local plot
+	if broke then
+		if can(trader) and WantsTrader(player) then return trader, "unit" end
+		best, kind, plot = district("DISTRICT_COMMERCIAL_HUB")
+		if best then return best, kind, plot end
+		best = building("BUILDING_MARKET")
+		if best then return best, "building" end
+	end
 	best, kind, plot = district("DISTRICT_CAMPUS")
 	if best then return best, kind, plot end
 	best = building("BUILDING_LIBRARY")
@@ -1328,9 +1429,19 @@ end
 
 function PlanProduction(player, queue, city)
 	local function can(row) return CanStart(player, queue, city, row) end
-	if city and IsGrowing() then
+	-- The cities go on growing during the war: soldiers up to what the next city takes, and none that cannot be paid.
+	local civil = false
+	if city and m_grew and not IsGrowing() then
+		local target = FindTarget()
+		local outlook = target and CityOutlook(target)
+		-- Walls and nothing to break them with: that comes first, or the soldiers there wait for ever.
+		local engine = CountRams(player) == 0 and WantsSiege(player, outlook) and BestSiege(can)
+		if engine then return engine, "unit" end
+		civil = IsBroke(player) or CountArmy(player) >= math.max(MAX_ARMY, (outlook and outlook.needed or 0) + 2 * WAVE_UNITS)
+	end
+	if city and (IsGrowing() or civil) then
 		local plan = Try("plan_growth", function()
-			local row, kind, plot = PlanGrowth(player, queue, city)
+			local row, kind, plot = PlanGrowth(player, queue, city, civil)
 			return row and { row, kind, plot }
 		end)
 		if plan then return plan[1], plan[2], plan[3] end
@@ -1917,6 +2028,17 @@ function CarryOn(player, target)
 	return near >= outlook.needed
 end
 
+-- Held up behind the others on the way to the rally point: a neck of land has no room for eighteen.
+function Queued(unit, rally)
+	local id, at = unit:GetID(), unit:GetX() .. "," .. unit:GetY()
+	local s = m_standing[id]
+	if not s or s.at ~= at then
+		s = { at = at, since = Turn() }
+		m_standing[id] = s
+	end
+	return Turn() - s.since >= QUEUE_TURNS and Distance(unit, rally) <= QUEUE_RADIUS
+end
+
 function UpdatePhase(player)
 	Try("seen", LogSeen)
 	local target = FindTarget()
@@ -1963,7 +2085,7 @@ function UpdatePhase(player)
 				soldiers[#soldiers + 1] = unit
 				-- One step further back counts too: the plots in front may all be taken.
 				if Distance(unit, target) <= stage + 1 then staged = staged + 1 end
-			elseif unit:GetDamage() < REFIT and Distance(unit, rally) <= RALLY_RADIUS + 2 then
+			elseif unit:GetDamage() < REFIT and (Distance(unit, rally) <= RALLY_RADIUS + 2 or m_grew and Queued(unit, rally)) then
 				waiting[#waiting + 1] = id
 				gathering[#gathering + 1] = unit
 			elseif unit:GetDamage() < REFIT then
@@ -1978,7 +2100,7 @@ function UpdatePhase(player)
 		m_still.since = nil
 	else
 		m_still.since = m_still.since or Turn()
-		needed = math.max(ASSAULT_UNITS, needed - math.max(0, Turn() - m_still.since - PATIENCE))
+		needed = math.max(ASSAULT_UNITS, needed - (m_grew and 2 or 1) * math.max(0, Turn() - m_still.since - PATIENCE))
 	end
 	-- Safety net: whatever blocks the way, a whole army must not stand around until the end of the game.
 	local stuck = not m_assault and #far > 0 and #gathering >= needed and StoodStill(gathering) >= STUCK_TURNS
@@ -2553,6 +2675,16 @@ function Destination(unit)
 	if Explores(unit) then return nil end
 	local target = FindTarget()
 	local rally = target and FindRally(Players[Me()], target)
+	if IsGrowing() and Turn() >= GROW_ARM then      -- gather in the city nearest to them before the march: it took v34 19 turns
+		local goal, near = FindGoal(), nil
+		for _, city in Players[Me()]:GetCities():Members() do
+			local spot = { x = city:GetX(), y = city:GetY() }
+			spot.d = goal and Map.GetPlotDistance(spot.x, spot.y, goal.x, goal.y)
+			if spot.d and (not near or spot.d < near.d) then near = spot end
+		end
+		if near and unit:GetDamage() < REFIT and Distance(unit, near) > RALLY_RADIUS then return near, "muster" end
+		return nil
+	end
 	if not rally then return nil end
 	if m_assault and m_committed[unit:GetID()] and not m_healing[unit:GetID()] and AtWarWith(target.player) then return target, "advance" end
 	if unit:GetDamage() < HURT and not m_healing[unit:GetID()] then return rally, "muster" end
@@ -3477,6 +3609,8 @@ function Tick()
 	if Try("government", function() return DoGovernment(player) end) then return end
 	if Try("policy", function() return DoPolicies(player) end) then return end
 	if Try("pantheon", function() return DoPantheon(player) end) then return end
+	if Try("governor_promotion", function() return DoGovernorPromotion(player) end) then return end
+	if m_asked.governor_promotion then m_asked.governor_promotion.done = true end
 	if Try("governor", function() return DoGovernor(player) end) then return end
 	if not m_asked.place_governor and Try("place_governor", function() return PlaceGovernor(player) end) then
 		m_asked.place_governor.done = true
