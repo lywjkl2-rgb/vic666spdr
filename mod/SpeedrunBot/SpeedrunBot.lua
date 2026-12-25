@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 40
+local VERSION = 41
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -2926,7 +2926,7 @@ function PlanSwap(unit, spot)
 	if passes then
 		local target = FindTarget()
 		local outlook = target and CityOutlook(target)
-		passes = outlook ~= nil and outlook.walls > 0
+		passes = outlook and outlook.walls > 0
 		if not passes and m_swapped[unit:GetID()] then return nil end
 	end
 	local best, bestScore

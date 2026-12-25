@@ -2262,3 +2262,22 @@ def test_keeps_the_target_between_two_attacks(civ):
     """)
     assert [e["assault"] for e in events(civ) if e["ev"] == "phase" and e["assault"]] == []
     assert (civ.eval("BEFORE.x"), civ.eval("AFTER.x")) == (12, 12)
+
+
+def test_engines_still_swap_when_the_city_has_just_gone(civ):
+    marching(civ, 0)
+    civ.execute('AddUnit(60, "UNIT_ARCHER", 5, 6); AddUnit(61, "UNIT_WARRIOR", 6, 7)')
+    civ.execute("""
+        CityOutlook = function() return { walls = 50, defence = 1, needed = 1, defenders = 0 } end
+        IsSiege = function(u) return u:GetID() == 60 end
+        CanBreach, Firepower = function() return true end, function() return 99 end
+        ASSAULT_UNITS, GROW_PATIENCE, GROW_ARCHERS = 1, 0, 0; Queued = function() return true end
+        FindRally = function() return { x = 5, y = 7 } end
+        Players[0]:GetUnits():FindID(61).GetDamage = function() return 70 end
+        UpdatePhase(Players[0])
+        CityOutlook = function() return false end
+    """)
+    assert [e["assault"] for e in events(civ) if e["ev"] == "phase"] == [True]
+    civ.execute(NARROW)
+    civ.execute("PLAN = Swap(BACK, { x = 12, y = 12 })")
+    assert civ.eval("PLAN and PLAN.op") == "swap"
