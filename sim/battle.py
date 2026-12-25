@@ -67,6 +67,10 @@ def scenario(seed):
                 floods=0.05, aggression=r.uniform(0.7, 1.0), caution=r.uniform(0.3, 0.8), retreat=r.choice([50, 60, 70]), chase=r.choice([5, 6, 7]))
 
 
+# A walled city behind a neck of land, met with crossbows and trebuchets around turn 75 (Poland v35).
+LATE = dict(late=True, start=75, last=110, distance=14, neck=2, settler=0, builder=0, ourRate=20, theirRate=9, income=5, wallTurn=0)
+
+
 def source(rev=None):
     if rev:
         return subprocess.run(["git", "show", f"{rev}:{BOT}"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
@@ -86,8 +90,10 @@ def play(job):
     lua.execute((ROOT / "tests/fake_civ.lua").read_text())
     lua.execute((ROOT / "sim/world.lua").read_text())
     lua.eval("SIM.setup")(seed, lua.table_from({**scenario(seed), **extra}))
+    if extra.get("late"):        # such a war follows a growth phase
+        code = code.replace("local m_grew = false", "local m_grew = true").replace("GROW_TURN = 15 ", "GROW_TURN = 999 ")
     lua.execute(code + DRIVER)
-    won, turn, lost, killed, war, stats, blows, hurt = lua.eval("SimPlay")(LAST_TURN)
+    won, turn, lost, killed, war, stats, blows, hurt = lua.eval("SimPlay")(extra.get("last", LAST_TURN))
     return dict(seed=seed, won=bool(won), turn=turn, lost=lost, killed=killed, war=war, city=hurt,
                 stats={k: list(v.values()) for k, v in stats.items()}, blows=list(blows.values()), errors=list(lua.eval("SIM.errors").values()))
 

@@ -23,6 +23,13 @@ GameInfo.Units = rows({
 	{ UnitType = "UNIT_SWORDSMAN", FormationClass = LAND, Combat = 35, Cost = 45, BaseMoves = 2, PromotionClass = MELEE, turn = 50 },
 	{ UnitType = "UNIT_CATAPULT", FormationClass = LAND, Combat = 25, Bombard = 35, Range = 2, Cost = 60, BaseMoves = 2, PromotionClass = "PROMOTION_CLASS_SIEGE", turn = 48 },
 	{ UnitType = "UNIT_HORSEMAN", FormationClass = LAND, Combat = 36, Cost = 40, BaseMoves = 4, PromotionClass = "PROMOTION_CLASS_LIGHT_CAVALRY", turn = 999 },
+	-- For the late siege (`late`): what Poland v35 marched with from turn 70 on.
+	{ UnitType = "UNIT_HEAVY_CHARIOT", FormationClass = LAND, Combat = 28, Cost = 33, BaseMoves = 2, PromotionClass = "PROMOTION_CLASS_HEAVY_CAVALRY", turn = 999 },
+	{ UnitType = "UNIT_CROSSBOWMAN", FormationClass = LAND, Combat = 30, RangedCombat = 40, Range = 2, Cost = 90, BaseMoves = 2, PromotionClass = "PROMOTION_CLASS_RANGED", turn = 999, late = true },
+	{ UnitType = "UNIT_TREBUCHET", FormationClass = LAND, Combat = 35, Bombard = 45, Range = 2, Cost = 100, BaseMoves = 2, PromotionClass = "PROMOTION_CLASS_SIEGE", turn = 999, late = true },
+	{ UnitType = "UNIT_MAN_AT_ARMS", FormationClass = LAND, Combat = 45, Cost = 80, BaseMoves = 2, PromotionClass = MELEE, turn = 999, late = true },
+	{ UnitType = "UNIT_PIKEMAN", FormationClass = LAND, Combat = 45, Cost = 90, BaseMoves = 2, PromotionClass = SPEAR, turn = 999, late = true },
+	{ UnitType = "UNIT_KNIGHT", FormationClass = LAND, Combat = 50, Cost = 110, BaseMoves = 4, PromotionClass = "PROMOTION_CLASS_HEAVY_CAVALRY", turn = 999 },
 }, "UnitType")
 for row in GameInfo.Units() do row.Shot = row.RangedCombat or row.Bombard end
 
@@ -278,7 +285,7 @@ local function makeCity(side, x, y)
 	local queue = { GetCurrentProductionTypeHash = function() return c.prod end,
 		CanProduce = function(_, hash)
 			local row = GameInfo.Units[hash - 1001]
-			return row and row.Hash == hash and S.turn >= (row.turn or 1) and not S.building and not (S.noRam and row.UnitType == "UNIT_BATTERING_RAM") or false end }
+			return row and row.Hash == hash and Known(row) and not S.building and not (S.noRam and row.UnitType == "UNIT_BATTERING_RAM") or false end }
 	function c:GetBuildQueue() return queue end
 	local district = { IsUnderSiege = function() return c.siege or false end, GetDefenseStrength = function() return cityStrength(c) end,
 		GetMaxDamage = function(_, kind) return kind == 1 and (c.walls > 0 and S.wallHealth or 0) or 200 end,
@@ -288,6 +295,7 @@ local function makeCity(side, x, y)
 	return c
 end
 local U = UnitOperationTypes
+function Known(row) if S.late then return row.late or false end return S.turn >= (row.turn or 1) end
 local farmOp
 UnitManager = {
 	GetReachableMovement = function(u) return (reachable(u)) end,
@@ -316,7 +324,7 @@ UnitManager = {
 	end,
 }
 CityManager = {
-	CanStartCommand = function(c, _, p) local row = GameInfo.Units[p[1] - 1001]; return row and S.turn >= row.turn and S.gold >= 4 * row.Cost or false end,
+	CanStartCommand = function(c, _, p) local row = GameInfo.Units[p[1] - 1001]; return row and Known(row) and S.gold >= 4 * row.Cost or false end,
 	RequestCommand = function(c, op, p)
 		local row = GameInfo.Units[p[1] - 1001]
 		S.gold = S.gold - 4 * row.Cost
@@ -455,9 +463,28 @@ function S.setup(seed, p)
 			for _, n in pairs(queue[at].near) do if not n.wall and not seen[n.i] then seen[n.i] = true; queue[#queue + 1] = n end end
 			at = at + 1
 		end
+		if S.neck then          -- a neck of land in front of the city, a few plots wide
+			for _, p in pairs(plots) do
+				if p.x > cities[1].x - 8 and p.x < cities[1].x - 1 and math.abs(p.y - cities[1].y) > S.neck then p.wall = true end
+			end
+			seen, queue, at = { [plotAt(cities[0].x, cities[0].y).i] = true }, { plotAt(cities[0].x, cities[0].y) }, 1
+			while queue[at] do
+				for _, n in pairs(queue[at].near) do if not n.wall and not seen[n.i] then seen[n.i] = true; queue[#queue + 1] = n end end
+				at = at + 1
+			end
+		end
 	until seen[plotAt(cities[1].x, cities[1].y).i]
+	if S.late then
+		for kind, n in pairs({ UNIT_HEAVY_CHARIOT = 3, UNIT_CROSSBOWMAN = 5, UNIT_TREBUCHET = S.engineTurn and 0 or 3 }) do
+			for _ = 1, n do spawn(0, kind, cities[0].x, cities[0].y) end
+		end
+		local guards = { "UNIT_PIKEMAN", "UNIT_CROSSBOWMAN", "UNIT_MAN_AT_ARMS" }
+		for i = 1, S.guards or 3 do spawn(1, guards[(i - 1) % 3 + 1], cities[1].x, cities[1].y) end
+		cities[1].walls = S.wallHealth
+	else
 	for _ = 1, S.ours do spawn(0, "UNIT_WARRIOR", cities[0].x, cities[0].y) end
 	for _ = 1, S.theirs do spawn(1, "UNIT_WARRIOR", cities[1].x, cities[1].y) end
+	end
 	S.enemyStock = 0
 	heal(0); heal(1); see()
 end
@@ -473,16 +500,19 @@ function S.endTurn()
 	c.siege = siege(c)
 	if not c.siege then c.health = math.min(200, c.health + 20) end
 	S.turn = S.turn + 1
+	if S.turn == S.engineTurn then for _ = 1, 3 do spawn(0, "UNIT_TREBUCHET", cities[0].x, cities[0].y) end end
 	if S.turn == S.wallTurn then c.walls = S.wallHealth end
 	-- Their production: more of it goes into the army once we are at war.
 	S.enemyStock = S.enemyStock + S.theirRate * (S.war and 1 or 0.6) * (1 + 0.01 * S.turn)
-	local pick = S.next or "UNIT_WARRIOR"
+	local pick = S.next or S.late and "UNIT_PIKEMAN" or "UNIT_WARRIOR"
 	if S.enemyStock >= GameInfo.Units[pick].Cost then
 		S.enemyStock = S.enemyStock - GameInfo.Units[pick].Cost
 		spawn(1, pick, c.x, c.y)
 		local r = rnd()
+		if S.late then S.next = r < 0.35 and "UNIT_CROSSBOWMAN" or r < 0.6 and "UNIT_PIKEMAN" or r < 0.85 and "UNIT_MAN_AT_ARMS" or "UNIT_KNIGHT" else
 		S.next = S.turn >= S.steel and rnd() < 0.5 and "UNIT_SWORDSMAN" or S.turn >= S.horses and r < 0.35 and "UNIT_HORSEMAN" or S.turn >= 25 and r < 0.65 and "UNIT_ARCHER"
 			or S.turn >= 40 and "UNIT_SPEARMAN" or "UNIT_WARRIOR"
+		end
 	end
 	-- Ours.
 	local own = cities[0]
@@ -499,7 +529,7 @@ function S.endTurn()
 	if row and own.stock >= row.Cost then own.stock = own.stock - row.Cost; spawn(0, row.UnitType, own.x, own.y); own.prod = 0
 	elseif not row then own.prod, own.stock = 0, math.min(own.stock, 30) end
 	heal(0); heal(1); see()
-	if #units[0] == 0 and S.turn > 60 then S.over = true end
+	if #units[0] == 0 and S.turn > (S.late and S.start or 60) then S.over = true end
 end
 function S.result()
 	return S.won, S.turn, S.lost[0], S.lost[1], S.warTurn or -1, S.stats, S.blows, 200 - cities[1].health

@@ -1527,6 +1527,7 @@ def test_catapults_where_no_ram_is_to_be_had(walls, ram, item):
         BUILT = PlanProduction(Players[0], {{ CanProduce = function(_, hash) return {str(ram).lower()} or hash ~= GameInfo.Units["UNIT_BATTERING_RAM"].Hash end }})
     """)
     built = lua.eval("BUILT.UnitType")
+    built = "UNIT_CATAPULT" if built == "UNIT_TREBUCHET" else built       # any engine will do
     assert built == item if item else built not in ("UNIT_CATAPULT", "UNIT_BATTERING_RAM")
 
 
@@ -1933,3 +1934,70 @@ def test_a_refused_promotion_does_not_hold_up_the_game(civ):
     civ.execute(GOVERNORS + "DEAF = true; Fire('LocalPlayerTurnBegin')")
     civ.eval("Run")(15)
     assert civ.eval("HAS[502]")
+
+
+def test_recruits_everybody_on_offer_in_one_turn(civ):
+    civ.execute("""
+        GREAT = { { Individual = 0, may = true }, { Individual = 5, may = true } }
+        EndTurnBlockingTypes.ENDTURN_BLOCKING_CLAIM_GREAT_PERSON = 98; W.block = 98
+        local ask = UI.RequestPlayerOperation
+        UI.RequestPlayerOperation = function(id, op, p)
+            if op == PlayerOperations.RECRUIT_GREAT_PERSON then
+                for _, g in ipairs(GREAT) do if g.Individual == p[PlayerOperations.PARAM_GREAT_PERSON_INDIVIDUAL_TYPE] then g.may = false end end
+                if not GREAT[1].may and not GREAT[2].may then W.block = nil end
+                REQUESTS[#REQUESTS + 1] = "recruit"
+                return
+            end
+            return ask(id, op, p)
+        end
+    """)
+    clicks(civ, 2)
+    turn = civ.eval("W.turn")
+    civ.eval("Run")(6)
+    got = [e for e in events(civ) if e["ev"] == "recruit"]
+    assert len(got) == 2 and {e["turn"] for e in got} == {turn}
+
+
+@pytest.mark.parametrize("known", [True, False])
+@pytest.mark.parametrize("what, state, api, has, block", [
+    ("research", "tech", "GetTechs", "HasTech", "ENDTURN_BLOCKING_RESEARCH"),
+    ("civic", "civic", "GetCulture", "HasCivic", "ENDTURN_BLOCKING_CIVIC")])
+def test_chooses_again_when_a_great_person_finished_it(civ, what, state, api, has, block, known):
+    """The game goes on naming the old technology; either it is known already, or the game says that it waits."""
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    before = requests(civ).count(what)
+    civ.execute(f"""
+        Fire('LocalPlayerTurnBegin'); W.{state} = 0
+        PickByPriority = function(_, _, ok) for i = 0, 1 do if ok({{ Index = i }}) then
+            return {{ Index = i, Hash = 1001 + i, TechnologyType = "T" .. i, CivicType = "C" .. i }} end end end
+        local get = Players[0].{api}
+        Players[0].{api} = function(self) local t = get(self); t.{has} = function(_, i) return {str(known).lower()} and i == 0 end; return t end
+        EndTurnBlockingTypes.{block} = 97; W.block = {"nil" if known else 97}
+    """)
+    civ.eval("Run")(2)
+    assert requests(civ).count(what) > before
+    assert [e["done"] for e in events(civ) if e["ev"] == "needs_choice"] == [known]
+
+
+def test_goes_on_towards_artillery_after_the_list(civ):
+    growing(civ)
+    civ.execute("""
+        local list = { "TECH_SAILING", "TECH_BANKING", "TECH_PRINTING", "TECH_STEEL" }
+        local rows = {}
+        for i, n in ipairs(list) do rows[i] = { TechnologyType = n, Index = 50 + i, Hash = 950 + i }; rows[n] = rows[i] end
+        GameInfo.Technologies = setmetatable(rows, { __call = function() local i = 0; return function() i = i + 1; return rows[i] end end })
+        local needs = { { Technology = "TECH_BANKING", PrereqTech = "TECH_PRINTING" } }
+        GameInfo.TechnologyPrereqs = function() local i = 0; return function() i = i + 1; return needs[i] end end
+        TECHS = { HasTech = function() return false end, GetResearchCost = function(_, i) return i end,
+            CanResearch = function(_, i) return i == rows.TECH_SAILING.Index or i == rows.TECH_PRINTING.Index end }
+        NEXT = PlanResearch({ GetTechs = function() return TECHS end })
+    """)
+    assert civ.eval("NEXT.TechnologyType") == "TECH_PRINTING"
+
+
+def test_crossbows_do_not_scout_during_the_war(civ):
+    marching(civ, 0)
+    civ.execute('GameInfo.Units.UNIT_ARCHER.Combat = 30; AddUnit(60, "UNIT_ARCHER", 5, 6); AddUnit(61, "UNIT_WARRIOR", 6, 6); FindGoal = function() end')
+    civ.execute("A, B = Explores(Players[0]:GetUnits():FindID(60)), Explores(Players[0]:GetUnits():FindID(61))")
+    assert not civ.eval("A") and civ.eval("B")

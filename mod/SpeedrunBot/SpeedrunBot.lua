@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 35
+local VERSION = 36
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -154,6 +154,7 @@ local GROW_TECHS = { "TECH_MINING", "TECH_POTTERY", "TECH_WRITING", "TECH_ANIMAL
 	"TECH_THE_WHEEL", "TECH_IRON_WORKING", "TECH_MASONRY", "TECH_ENGINEERING", "TECH_MACHINERY", "TECH_APPRENTICESHIP", "TECH_MATHEMATICS", "TECH_EDUCATION",
 	-- Trebuchets, then bombards: by turn 120 the walls of v34 laughed at crossbows.
 	"TECH_HORSEBACK_RIDING", "TECH_CONSTRUCTION", "TECH_MILITARY_ENGINEERING", "TECH_STIRRUPS", "TECH_MILITARY_TACTICS", "TECH_GUNPOWDER", "TECH_METAL_CASTING" }
+local TECH_GOALS = { "TECH_METAL_CASTING", "TECH_BANKING", "TECH_MILITARY_SCIENCE", "TECH_CHEMISTRY", "TECH_STEEL" }   -- steel: artillery, and walls are no use any more
 -- Straight to Political Philosophy: Oligarchy gives melee and anti-cavalry units +4 strength.
 local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_FOREIGN_TRADE", "CIVIC_STATE_WORKFORCE",
 	"CIVIC_EARLY_EMPIRE", "CIVIC_POLITICAL_PHILOSOPHY", "CIVIC_MILITARY_TRADITION",
@@ -210,6 +211,7 @@ local m_over = false               -- the game has been won or lost
 local m_still = { turn = 0, n = 0, at = {} }   -- how long the gathering army has stood still, and where
 local m_stall = {}                 -- { key, health, since }: how long the attack has not hurt the city
 local m_refused = {}               -- "city:item" -> turn until which not to ask for it again
+local m_choice = nil              -- the choice already reported this turn
 local m_grew = false               -- this game began with a growth phase
 local m_standing = {}              -- soldier -> { at = plot, since = turn }
 local m_noPromotion = 0            -- turn until which governors are appointed instead of promoted
@@ -394,6 +396,14 @@ end
 
 function PlanResearch(player)
 	local techs = player:GetTechs()
+	local listed = false
+	for _, name in ipairs(GROW_TECHS) do
+		local row = GameInfo.Technologies[name]
+		listed = listed or row and not techs:HasTech(row.Index) and techs:CanResearch(row.Index)
+	end
+	-- v35 had no plan after bombards, and went for sailing, astrology and irrigation.
+	local path = m_grew and not listed and Try("tech_path", function() return TechPath(techs) end)
+	if path then return path end
 	return PickByPriority(GameInfo.Technologies, m_grew and GROW_TECHS or IsRider() and RIDER_TECH_PRIORITY or TECH_PRIORITY,
 		function(r) return not techs:HasTech(r.Index) and techs:CanResearch(r.Index) end,
 		function(r) return techs:GetResearchCost(r.Index) end)
@@ -406,9 +416,45 @@ function PlanCivic(player)
 		function(r) return culture:GetCultureCost(r.Index) end)
 end
 
+-- A great scientist finished the technology in the middle of the turn (Poland v35, turn 105): the game still names it as
+-- the one being researched, and at the same time waits for a new choice.
+function NeedsChoice(what, done, current)
+	local waits = Try("blocking", BlockingName) == "ENDTURN_BLOCKING_" .. what
+	if (done or waits) and m_choice ~= what .. Turn() then
+		m_choice = what .. Turn()
+		Log("needs_choice", { what = what, current = current, done = done, waits = waits })
+	end
+	return done or waits
+end
+
+-- The next step towards one of these: the first technology on the way that can be researched now.
+function TechPath(techs)
+	if not GameInfo.TechnologyPrereqs then return nil end
+	local needs = {}
+	for row in GameInfo.TechnologyPrereqs() do
+		needs[row.Technology] = needs[row.Technology] or {}
+		table.insert(needs[row.Technology], row.PrereqTech)
+	end
+	local seen = {}
+	local function step(name)
+		local row = GameInfo.Technologies[name]
+		if not row or seen[name] or techs:HasTech(row.Index) then return nil end
+		seen[name] = true
+		if techs:CanResearch(row.Index) then return row end
+		for _, need in ipairs(needs[name] or {}) do
+			local found = step(need)
+			if found then return found end
+		end
+	end
+	for _, goal in ipairs(TECH_GOALS) do
+		local found = step(goal)
+		if found then return found end
+	end
+end
+
 function DoResearch(player)
 	local current = player:GetTechs():GetResearchingTech()
-	if current ~= -1 then Landed("research", current, "research"); return false end
+	if current ~= -1 and not NeedsChoice("RESEARCH", player:GetTechs():HasTech(current), current) then Landed("research", current, "research"); return false end
 	local row = PlanResearch(player)
 	if not row then return false end
 	local may, ask = MayAsk("research")
@@ -424,7 +470,7 @@ end
 
 function DoCivic(player)
 	local current = player:GetCulture():GetProgressingCivic()
-	if current ~= -1 then Landed("civic", current, "civic"); return false end
+	if current ~= -1 and not NeedsChoice("CIVIC", player:GetCulture():HasCivic(current), current) then Landed("civic", current, "civic"); return false end
 	local row = PlanCivic(player)
 	if not row then return false end
 	local may, ask = MayAsk("civic")
@@ -957,14 +1003,21 @@ function FindGoal()
 	return m_found.goal
 end
 
+-- Poland v35 sent trebuchets, bombards and men-at-arms scouting in the middle of the siege.
+function MayScout(unit)
+	local info = UnitInfo(unit)
+	return Shot(info) == 0 and ((info.Combat or 0) <= MIN_FIGHTER or not FindTarget())
+end
+
 -- Units that look for the enemy: many while there is nothing to attack, a few until the way to
 -- their capital is known. The others stay together, and near home.
 function Explores(unit)
 	local goal = FindGoal()
 	if goal and goal.capital and goal.sure then return false end
+	if m_grew and not MayScout(unit) then return false end
 	local n, limit = 0, (FindTarget() or IsGrowing()) and KEEP_EXPLORING or EXPLORERS
 	for _, u in Players[Me()]:GetUnits():Members() do
-		if (GameInfo.Units[u:GetUnitType()].Combat or 0) >= MIN_FIGHTER and u:GetDamage() < TIRED then
+		if (GameInfo.Units[u:GetUnitType()].Combat or 0) >= MIN_FIGHTER and u:GetDamage() < TIRED and (not m_grew or MayScout(u)) then
 			if u:GetID() == unit:GetID() then return true end
 			n = n + 1
 			if n >= limit then return false end
@@ -3267,12 +3320,15 @@ function IsGreat(unit) return (UnitInfo(unit).UnitType or ""):find("^UNIT_GREAT_
 
 -- Everybody who can be had for points, at once. Generals and admirals too: +5 strength for those around them.
 function DoRecruit(player)
-	if m_asked.recruit then return false end          -- once per turn
-	m_asked.recruit = { n = 1, at = m_clock, done = true }
+	local asked = m_asked.recruit or { n = 0, at = -1000, done = true, who = {} }
+	m_asked.recruit = asked
+	if m_clock - asked.at < RETRY_SECONDS then return false end      -- the last one may still be on the way
+	asked.at = m_clock
 	local people = Game.GetGreatPeople()
 	LogApi("GreatPeople", people)
 	for _, entry in ipairs(people:GetTimeline()) do
-		if entry.Individual and people:CanRecruitPerson(Me(), entry.Individual) then
+		if entry.Individual and (asked.who[entry.Individual] or 0) < 2 and people:CanRecruitPerson(Me(), entry.Individual) then
+			asked.who[entry.Individual] = (asked.who[entry.Individual] or 0) + 1
 			local row = GameInfo.GreatPersonIndividuals[entry.Individual]
 			local p = { [PlayerOperations.PARAM_GREAT_PERSON_INDIVIDUAL_TYPE] = entry.Individual }
 			UI.RequestPlayerOperation(Me(), PlayerOperations.RECRUIT_GREAT_PERSON, p)
