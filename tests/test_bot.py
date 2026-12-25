@@ -2001,3 +2001,76 @@ def test_crossbows_do_not_scout_during_the_war(civ):
     civ.execute('GameInfo.Units.UNIT_ARCHER.Combat = 30; AddUnit(60, "UNIT_ARCHER", 5, 6); AddUnit(61, "UNIT_WARRIOR", 6, 6); FindGoal = function() end')
     civ.execute("A, B = Explores(Players[0]:GetUnits():FindID(60)), Explores(Players[0]:GetUnits():FindID(61))")
     assert not civ.eval("A") and civ.eval("B")
+
+
+NARROW = """
+    -- A road one plot wide: (5,6) behind, (6,7) in front, the city further on.
+    BACK, FRONT = Players[0]:GetUnits():FindID(60), Players[0]:GetUnits():FindID(61)
+    local can = UnitManager.CanStartOperation
+    UnitManager.CanStartOperation = function(u, op, x, p) if op == "swap" then return ALLOWED ~= false end return can(u, op, x, p) end
+    Field = function() return setmetatable({ [Map.GetPlot(5, 6):GetIndex()] = 9, [Map.GetPlot(6, 7):GetIndex()] = 8 }, nil) end
+"""
+
+
+@pytest.mark.parametrize("damage, allowed, swaps", [(70, True, True), (0, True, False), (70, False, False)])
+def test_trades_places_with_the_wounded(civ, damage, allowed, swaps):
+    marching(civ, 0)
+    civ.execute('AddUnit(60, "UNIT_WARRIOR", 5, 6); AddUnit(61, "UNIT_WARRIOR", 6, 7)')
+    civ.execute(f"Players[0]:GetUnits():FindID(61).GetDamage = function() return {damage} end; ALLOWED = {str(allowed).lower()}; UpdatePhase(Players[0])")
+    civ.execute(NARROW)
+    civ.execute("PLAN = Swap(BACK, { x = 12, y = 12 }); AGAIN = Swap(BACK, { x = 12, y = 12 })")
+    assert (civ.eval("PLAN and PLAN.op") == "swap") == swaps
+    assert not civ.eval("AGAIN")          # once a turn, or they would go round in circles
+
+
+def test_no_swap_where_the_game_does_not_know_it(civ):
+    marching(civ, 0)
+    civ.execute('AddUnit(60, "UNIT_WARRIOR", 5, 6); AddUnit(61, "UNIT_WARRIOR", 6, 7)')
+    civ.execute("Players[0]:GetUnits():FindID(61).GetDamage = function() return 70 end; UpdatePhase(Players[0])")
+    civ.execute(NARROW + "UnitOperationTypes.SWAP_UNITS = nil")
+    assert not civ.eval("Swap(BACK, { x = 12, y = 12 })")
+
+
+def test_commercial_hub_before_more_soldiers_when_income_is_low(civ):
+    growing(civ, 5)
+    civ.execute("""
+        WantsSettler, WantsBuilder, WantsTrader = function() return false end, function() return false end, function() return false end
+        local i = #GameInfo.Districts + 1
+        local hub = { DistrictType = "DISTRICT_COMMERCIAL_HUB", Index = i, Hash = 7000 }
+        GameInfo.Districts.DISTRICT_COMMERCIAL_HUB = hub
+        W.turn = 62; BUILT.BUILDING_MONUMENT, BUILT.BUILDING_LIBRARY, BUILT.BUILDING_MARKET = true, true, true
+        HasDistrict = function(_, name) return name == "DISTRICT_CAMPUS" end
+        DistrictPlot = function() return Map.GetPlot(6, 6) end
+        Income = function() return GAIN end
+        GAIN = 5
+    """)
+    assert plan(civ) == "DISTRICT_COMMERCIAL_HUB"
+    civ.execute("GAIN = 20")
+    assert plan(civ).startswith("UNIT")
+
+
+def test_soldiers_in_production_count_against_the_income(civ):
+    growing(civ, 5)
+    civ.execute("""
+        Income = function() return 1 end
+        Players[0].GetTreasury = function() return { GetGoldBalance = function() return 15 end } end
+        CITIES[1].prod = 0; FREE = IsBroke(Players[0])
+        CITIES[1].prod = GameInfo.Units.UNIT_WARRIOR.Hash; BUSY = IsBroke(Players[0])
+    """)
+    assert not civ.eval("FREE") and civ.eval("BUSY")
+
+
+def test_archers_in_the_queue_count_against_walls(civ):
+    marching(civ, 0)
+    for i in range(9):
+        civ.execute(f'AddUnit({60 + i}, "UNIT_ARCHER", {i % 3}, {i // 3})')
+    civ.execute("""
+        CityOutlook = function() return { walls = 50, defence = 30, needed = 8, defenders = 0, district = nil } end
+        LogSiege = function() end
+        FindRally = function() return { x = 8, y = 8 } end          -- further away than the others may stand
+        Queued = function() return true end
+        for t = 70, 73 do W.turn = t; Fire('LocalPlayerTurnBegin'); UpdatePhase(Players[0]) end
+    """)
+    waits = [e for e in events(civ) if e["ev"] == "waiting"]
+    assert waits and waits[-1]["shooters"] == 9 and waits[-1]["possible"]
+    assert [e["assault"] for e in events(civ) if e["ev"] == "phase"] == [True]

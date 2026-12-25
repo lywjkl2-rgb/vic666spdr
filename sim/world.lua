@@ -305,6 +305,11 @@ UnitManager = {
 	CanStartOperation = function(u, op, _, p)
 		if u.moves <= 0 and op ~= U.FORTIFY and op ~= U.SKIP_TURN then return false end
 		if op == U.RANGE_ATTACK then return u.info.Shot ~= nil and not (u.info.Bombard and u.moves < u.info.BaseMoves) and dist(u.x, u.y, p.x, p.y) <= u.info.Range and sees(u, p.x, p.y) end
+		if op == U.SWAP_UNITS then
+			local v, there, here = occupant(plotAt(p.x, p.y)), plotAt(p.x, p.y), plotAt(u.x, u.y)
+			local function may(w, plot) return w.moves >= plot.cost or w.moves >= w.info.BaseMoves end
+			return v ~= nil and v ~= u and v.side == u.side and v.moves > 0 and dist(u.x, u.y, p.x, p.y) == 1 and may(u, there) and may(v, here)
+		end
 		if op == U.MOVE_TO then
 			if p.mod then return true end
 			for _, i in ipairs((reachable(u))) do if plots[i].x == p.x and plots[i].y == p.y then return true end end
@@ -315,6 +320,13 @@ UnitManager = {
 	end,
 	RequestOperation = function(u, op, p)
 		if op == U.RANGE_ATTACK then fight(u, p.x, p.y, true)
+		elseif op == U.SWAP_UNITS then
+			local v = occupant(plotAt(p.x, p.y))
+			u.moves, v.moves = math.max(0, u.moves - plotAt(v.x, v.y).cost), math.max(0, v.moves - plotAt(u.x, u.y).cost)
+			u.x, u.y, v.x, v.y = v.x, v.y, u.x, u.y
+			u.acted, v.acted, u.dug, v.dug = true, true, 0, 0
+			S.swaps = (S.swaps or 0) + 1
+			see()
 		elseif op == U.MOVE_TO and p.mod then
 			if dist(u.x, u.y, p.x, p.y) == 1 then fight(u, p.x, p.y, false) end
 		elseif op == U.MOVE_TO then moveTo(u, plotAt(p.x, p.y))
@@ -475,12 +487,12 @@ function S.setup(seed, p)
 		end
 	until seen[plotAt(cities[1].x, cities[1].y).i]
 	if S.late then
-		for kind, n in pairs({ UNIT_HEAVY_CHARIOT = 3, UNIT_CROSSBOWMAN = 5, UNIT_TREBUCHET = S.engineTurn and 0 or 3 }) do
+		for kind, n in pairs(S.thin and { UNIT_WARRIOR = 2, UNIT_HEAVY_CHARIOT = 3, UNIT_ARCHER = 1, UNIT_CROSSBOWMAN = 2 } or { UNIT_HEAVY_CHARIOT = 3, UNIT_CROSSBOWMAN = 5, UNIT_TREBUCHET = S.engineTurn and 0 or 3 }) do
 			for _ = 1, n do spawn(0, kind, cities[0].x, cities[0].y) end
 		end
 		local guards = { "UNIT_PIKEMAN", "UNIT_CROSSBOWMAN", "UNIT_MAN_AT_ARMS" }
 		for i = 1, S.guards or 3 do spawn(1, guards[(i - 1) % 3 + 1], cities[1].x, cities[1].y) end
-		cities[1].walls = S.wallHealth
+		if S.wallTurn <= S.start then cities[1].walls = S.wallHealth end
 	else
 	for _ = 1, S.ours do spawn(0, "UNIT_WARRIOR", cities[0].x, cities[0].y) end
 	for _ = 1, S.theirs do spawn(1, "UNIT_WARRIOR", cities[1].x, cities[1].y) end

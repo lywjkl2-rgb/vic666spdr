@@ -56,7 +56,7 @@ UnitCommandTypes = { PROMOTE = "promote", UPGRADE = "upgrade", PARAM_PROMOTION_T
 UnitOperationResults = { IMPROVEMENTS = 1, BEST_IMPROVEMENT = 2 }
 UnitCommandResults = { PROMOTIONS = 1 }
 MilitaryFormationTypes = { STANDARD_MILITARY_FORMATION = 0 }
-UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", PARAM_MODIFIERS = "mod", PARAM_FLAGS = "flags", RANGE_ATTACK = "range", BUILD_IMPROVEMENT = "improve", PARAM_IMPROVEMENT_TYPE = "imp", FOUND_CITY = "found", MOVE_TO = "move", FORTIFY = "fortify", SKIP_TURN = "skip" }
+UnitOperationTypes = { PARAM_X = "x", PARAM_Y = "y", PARAM_MODIFIERS = "mod", PARAM_FLAGS = "flags", RANGE_ATTACK = "range", BUILD_IMPROVEMENT = "improve", PARAM_IMPROVEMENT_TYPE = "imp", FOUND_CITY = "found", MOVE_TO = "move", SWAP_UNITS = "swap", FORTIFY = "fortify", SKIP_TURN = "skip" }
 EndTurnBlockingTypes = { NO_ENDTURN_BLOCKING = 0, ENDTURN_BLOCKING_PANTHEON = 9, ENDTURN_BLOCKING_UNITS = 11, ENDTURN_BLOCKING_GOVERNOR_IDLE = 10, ENDTURN_BLOCKING_CONSIDER_RAZE_CITY = 12 }
 ActionTypes = { ACTION_ENDTURN = "end" }
 Mouse = { eLClick = 1, eRClick = 2 }

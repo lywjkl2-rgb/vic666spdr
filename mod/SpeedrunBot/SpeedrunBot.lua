@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 36
+local VERSION = 37
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -49,6 +49,13 @@ REFUSED_ITEMS = 6             -- so many in one turn; more, and it is not the it
 GROW_UNTIL = 70               -- march by then, whatever has been researched
 BROKE_TURNS = 10              -- gold that is gone sooner than this at the present loss: no more soldiers, earn some first
 QUEUE_RADIUS = 9              -- soldiers held up in a queue this close to the rally point are as good as there
+WAIT_FOR_ENGINES = 8         -- turns an army that is big enough waits for something against walls; then MIN_BREAKERS will do
+MIN_BREAKERS = 3
+GROW_PATIENCE = 2            -- PATIENCE after a growth phase: waiting on in front of a city only helps the city (simulator: 20% -> 32%)
+SWAPS = true                 -- units trade places in a narrow road
+INCOME_WANTED = 12           -- gold per turn; below it, cities with a library build a commercial hub before more soldiers
+HUBS = 2                     -- so many of them
+UPKEEP = 3                   -- gold per turn a soldier now in production will cost
 QUEUE_TURNS = 2               -- after standing still for so long
 FIRST_CITY_GAIN = 4           -- movement points an enemy city must be nearer than the capital to be taken first
 GROW_FORCE = 8               -- soldiers to have, with crossbows known, to march earlier
@@ -211,6 +218,8 @@ local m_over = false               -- the game has been won or lost
 local m_still = { turn = 0, n = 0, at = {} }   -- how long the gathering army has stood still, and where
 local m_stall = {}                 -- { key, health, since }: how long the attack has not hurt the city
 local m_refused = {}               -- "city:item" -> turn until which not to ask for it again
+local m_swapped = {}               -- units that have traded places this turn
+local m_waitLogged = 0             -- turn of the last report on the army that gathers
 local m_choice = nil              -- the choice already reported this turn
 local m_grew = false               -- this game began with a growth phase
 local m_standing = {}              -- soldier -> { at = plot, since = turn }
@@ -1129,7 +1138,19 @@ end
 -- v34 lost 10 gold a turn with an empty treasury from turn 95 on and went on training soldiers, who disbanded.
 function IsBroke(player)
 	local income = Income(player)
-	return income ~= nil and income < 0 and player:GetTreasury():GetGoldBalance() < -BROKE_TURNS * income
+	if not income then return false end
+	-- Poland v36 ordered six knights and trebuchets while it still made money, and lost 17 a turn once they were there.
+	if m_grew then
+		Try("upkeep", function()
+			for _, city in player:GetCities():Members() do
+				local hash = city:GetBuildQueue():GetCurrentProductionTypeHash()
+				for row in GameInfo.Units() do
+					if row.Hash == hash and (row.Combat or 0) >= MIN_FIGHTER then income = income - UPKEEP end
+				end
+			end
+		end)
+	end
+	return income < 0 and player:GetTreasury():GetGoldBalance() < -BROKE_TURNS * income
 end
 
 function WantsSiege(player, outlook)
@@ -1436,6 +1457,19 @@ function PlanGrowth(player, queue, city, civil)
 	if best then return best, "unit" end
 	local settler, builder, trader = GameInfo.Units["UNIT_SETTLER"], GameInfo.Units["UNIT_BUILDER"], GameInfo.Units["UNIT_TRADER"]
 	if can(settler) and WantsSettler(player) then return settler, "unit" end
+	-- Poland v36 lived on 5 gold a turn until turn 75; its first commercial hub was ordered on turn 92, with nothing left.
+	local income, hubs = Income(player), 0
+	if income and income < INCOME_WANTED and army >= GROW_ARMY and Try("has_library", function() return HasDistrict(city, "DISTRICT_CAMPUS") end) then
+		for _, other in player:GetCities():Members() do
+			if Try("has_district", function() return HasDistrict(other, "DISTRICT_COMMERCIAL_HUB") end) then hubs = hubs + 1 end
+		end
+		if hubs < HUBS then
+			local row, what, plot = district("DISTRICT_COMMERCIAL_HUB")
+			if row then return row, what, plot end
+		end
+		local market = building("BUILDING_MARKET")
+		if market then return market, "building" end
+	end
 	-- v33 stood at 8 soldiers from turn 59 on, two short of the march, and built barracks and universities.
 	local crossbows = GameInfo.Technologies["TECH_MACHINERY"]
 	if army < GROW_FORCE and (Turn() >= GROW_ARM or crossbows and player:GetTechs():HasTech(crossbows.Index)) then
@@ -2118,7 +2152,11 @@ function UpdatePhase(player)
 		if IsRam(unit) and (Distance(unit, target) <= RAM_NEAR or Distance(unit, rally) <= RALLY_RADIUS + 2) then rams = rams + 1 end
 	end
 	-- Walls shrug off melee units unless a ram is there.
-	local shooters = Firepower(player, function(unit) return Distance(unit, target) <= RAM_NEAR or Distance(unit, rally) <= RALLY_RADIUS + 2 end)
+	-- Those further back in the queue count as well, as they do for the number gathered: Poland v36 stood in front of
+	-- walls with nine from turn 88 to 95, one crossbow short because it was two plots behind.
+	local shooters = Firepower(player, function(unit)
+		return Distance(unit, target) <= RAM_NEAR or Distance(unit, rally) <= RALLY_RADIUS + 2 or m_grew and Queued(unit, rally)
+	end)
 	local open = not outlook or outlook.walls <= 0 or rams > 0
 	local possible = open or shooters >= WALL_BREAKERS
 	local waiting, front, committed, soldiers, archers = {}, 0, {}, {}, 0
@@ -2153,13 +2191,19 @@ function UpdatePhase(player)
 		m_still.since = nil
 	else
 		m_still.since = m_still.since or Turn()
-		needed = math.max(ASSAULT_UNITS, needed - (m_grew and 2 or 1) * math.max(0, Turn() - m_still.since - PATIENCE))
+		needed = math.max(ASSAULT_UNITS, needed - (m_grew and 2 or 1) * math.max(0, Turn() - m_still.since - (m_grew and GROW_PATIENCE or PATIENCE)))
 	end
 	-- Safety net: whatever blocks the way, a whole army must not stand around until the end of the game.
 	local stuck = not m_assault and #far > 0 and #gathering >= needed and StoodStill(gathering) >= STUCK_TURNS
 	if stuck then
 		Log("stuck", { waiting = #waiting, far = #far, needed = needed })
 		for _, id in ipairs(far) do waiting[#waiting + 1] = id end
+	end
+	if not possible and m_grew and shooters >= MIN_BREAKERS and m_still.since and Turn() - m_still.since >= WAIT_FOR_ENGINES then possible = true end
+	if m_grew and not m_assault and m_waitLogged ~= Turn() then
+		m_waitLogged = Turn()
+		Log("waiting", { gathered = #waiting, far = #far, needed = needed, shooters = shooters, possible = possible, still = m_still.n,
+			since = m_still.since, walls = outlook and outlook.walls, defence = outlook and outlook.defence, defenders = outlook and outlook.defenders })
 	end
 	local assault = m_assault
 	local outnumbered = Try("field", function() return UpdateField(target, outlook, soldiers) end)
@@ -2779,6 +2823,33 @@ function PlanView(unit, spot)
 	return best and PlanMove(unit, "advance", best:GetX(), best:GetY())
 end
 
+-- Two of ours trade places, where the road is too narrow to pass: somebody fresh for a wounded unit in front, a soldier
+-- for an archer that has nothing to shoot at. Both need the movement for it; the game says whether they have.
+function PlanSwap(unit, spot)
+	local op = UnitOperationTypes.SWAP_UNITS
+	if not op or not SWAPS or m_swapped[unit:GetID()] or m_healing[unit:GetID()] or not IsArmy(unit) then return nil end
+	local field = Field(spot.x, spot.y)
+	local here = field[Map.GetPlot(unit:GetX(), unit:GetY()):GetIndex()]
+	if not here then return nil end
+	local best, bestScore
+	for _, u in Players[Me()]:GetUnits():Members() do
+		local x, y = u:GetX(), u:GetY()
+		if u:GetID() ~= unit:GetID() and IsArmy(u) and not m_swapped[u:GetID()] and u:GetMovesRemaining() > 0 and Distance(unit, { x = x, y = y }) == 1 then
+			local there = field[Map.GetPlot(x, y):GetIndex()]
+			local score = m_healing[u:GetID()] and 100 + u:GetDamage() or m_assault and not IsRanged(unit) and IsRanged(u) and 50 or nil
+			if score and there and there < here and (not best or score > bestScore)
+				and (#Enemies() == 0 or Survives(unit, x, y, 100 - unit:GetDamage())) then
+				local p = { [UnitOperationTypes.PARAM_X] = x, [UnitOperationTypes.PARAM_Y] = y }
+				if CanOrder(unit, op, p) then best, bestScore = { name = "swap", op = op, params = p, x = x, y = y, with = u:GetID() }, score end
+			end
+		end
+	end
+	if best then m_swapped[unit:GetID()], m_swapped[best.with] = true, true end
+	return best
+end
+
+function Swap(unit, spot) return Try("swap", function() return PlanSwap(unit, spot) end) or nil end
+
 function PlanCampaign(unit)
 	-- Everything worth hitting has been hit by now: those who would not live through the enemy's turn leave.
 	if not (m_quick and m_committed[unit:GetID()]) and Try("endangered", function() return Endangered(unit) end) then
@@ -2801,11 +2872,11 @@ function PlanCampaign(unit)
 		if Distance(unit, spot) <= (IsRanged(unit) and UnitInfo(unit).Range or 1) then
 			return IsRanged(unit) and AtWarWith(FindTarget().player) and Try("view", function() return PlanView(unit, spot) end) or nil
 		end
-		if IsRanged(unit) then return PlanStep(unit, name, spot.x, spot.y, spot, UnitInfo(unit).Range) end
+		if IsRanged(unit) then return PlanStep(unit, name, spot.x, spot.y, spot, UnitInfo(unit).Range) or Swap(unit, spot) end
 		if not m_storm then
 			local stage = StageDistance(CityOutlook(FindTarget()))
 			if Distance(unit, spot) <= stage then return nil end
-			return PlanStep(unit, name, spot.x, spot.y, spot, stage)
+			return PlanStep(unit, name, spot.x, spot.y, spot, stage) or Swap(unit, spot)
 		end
 		if Distance(unit, spot) <= RALLY_DISTANCE then
 			local plot = Try("siege_spot", function() return SiegeSpot(unit, spot) end)
@@ -2815,7 +2886,7 @@ function PlanCampaign(unit)
 				if step then return step end
 			end
 		end
-		return PlanStep(unit, name, spot.x, spot.y, spot)
+		return PlanStep(unit, name, spot.x, spot.y, spot) or Swap(unit, spot)
 	end
 	if name == "retreat" then
 		local x, y = unit:GetX(), unit:GetY()
@@ -2823,7 +2894,7 @@ function PlanCampaign(unit)
 		return PlanStep(unit, name, spot.x, spot.y) or PlanStepBack(unit)
 	end
 	-- At the rally point everybody closes up to the middle, or the first ones would block the last.
-	return PlanStep(unit, name, spot.x, spot.y)
+	return PlanStep(unit, name, spot.x, spot.y) or Swap(unit, spot)
 end
 
 -- The ram cannot defend itself: during a war it only stops on plots where one of our units stands.
@@ -3375,7 +3446,7 @@ function LogApis()
 	local player = Players[Me()]
 	for name, get in pairs({
 		PlayerOperations = function() return PlayerOperations, "COMMEM" end, Congress = function() return PlayerOperations, "CONGRESS" end,
-		Operations = function() return UnitOperationTypes, "TRADE" end, Trade = function() return player:GetTrade() end,
+		Operations = function() return UnitOperationTypes, "TRADE" end, Swap = function() return UnitOperationTypes, "SWAP" end, Trade = function() return player:GetTrade() end,
 		Influence = function() return player:GetInfluence() end, Eras = function() return Game.GetEras() end,
 		Culture = function() return player:GetCulture(), "Gover" end, Destroy = function() return CityDestroyDirectives end,
 		Diplomacy = function() return DiplomacyManager end, Recruit = function() return PlayerOperations, "GREAT" end,
@@ -3768,6 +3839,7 @@ function OnTurnBegin()
 	m_endTurnAt, m_lastBlock = nil, nil
 	m_turnStart, m_moved, m_late = m_clock, false, false
 	m_unitOrders, m_asked, m_badPlots, m_attacked = {}, {}, {}, {}
+	m_swapped = {}
 	m_sites.value, m_sites.key = {}, nil
 	m_fields, m_failedAttacks, m_foundAt, m_resting = {}, {}, nil, {}
 	m_pendingMove, m_problem, m_forced = nil, nil, nil
