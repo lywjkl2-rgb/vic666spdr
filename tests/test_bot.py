@@ -1414,3 +1414,41 @@ def test_a_new_government_gets_every_policy_card_again(civ):
     assert [e for e in events(civ) if e["ev"] == "government"]
     asked = [e["items"].split() for e in events(civ) if e["ev"] == "policy"]
     assert len(asked) == 1 and len(asked[0]) == 2
+
+
+@pytest.mark.parametrize("walls_there, at", [(50, "10,15"), (0, "11,18")])
+def test_a_walled_capital_is_left_only_for_a_city_without_walls(civ, walls_there, at):
+    # Poland v27: both had walls, and the army marched past the capital to the lesser city.
+    army(civ, 6)
+    civ.execute(f"""
+        AddEnemy(10, 15)
+        ENEMY_CITIES[2] = {{ GetX = function() return 11 end, GetY = function() return 18 end, GetDistrictID = function() return 7 end,
+            IsOriginalCapital = function() return false end }}
+        W.turn, W.walls, W.war = 40, 50, true
+        IsFar = function() return true end
+        CountRams = function() return 1 end
+        local real = CityOutlook
+        CityOutlook = function(t)
+            local o = real(t)
+            if o then o.needed, o.walls = 8, t.city == ENEMY_CITIES[2] and {walls_there} or 50 end
+            return o
+        end
+        CAPITAL, STEP = FindCapital, FindStep
+        FindCapital = function() return NearestCity(function(p, city) return city == ENEMY_CITIES[2] end) end
+        FindStep = function() return nil end
+    """)
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    civ.execute("FindCapital, FindStep = CAPITAL, STEP")
+    civ.eval("Run")(3)
+    assert [e["at"] for e in events(civ) if e["ev"] == "target"][-1] == at
+
+
+def test_explorers_look_for_the_capital_near_the_cities_they_know(civ):
+    # Poland v27 saw an American city on turn 35 and the capital three tiles from it on turn 68.
+    civ.execute("W.lesser = true; AddEnemy(10, 15); W.turn = 30; UNITS[2].x, UNITS[2].y = 3, 3")
+    def goal():
+        civ.execute("m = {FindExplorePlot(UNITS[2])}")
+        return civ.eval("Map.GetPlotDistance(m[1], m[2], 10, 15)")
+    near = goal()
+    assert near <= 3, near

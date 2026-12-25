@@ -4,7 +4,7 @@
 -- It only reads what the player can see.
 -- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
 
-local VERSION = 27
+local VERSION = 28
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -33,7 +33,7 @@ local WAVE_UNITS = 2               -- reinforcements leave the rally point in gr
 local REGROUP_BELOW = 3            -- healthy units left at the front: fall back and gather again
 local RALLY_DISTANCE = 4           -- rally point's distance from the enemy capital
 local RALLY_LIMIT = 14             -- and at most, where their borders keep us from getting closer
-local RALLY_DETOUR = 10            -- movement points the usual rally point may cost beyond one in front of the border
+local RALLY_DETOUR = 5            -- movement points the usual rally point may cost beyond one in front of the border
 local STEP_GAIN = 8                -- a lesser city of the enemy comes before the capital only if it is this much closer
 local STUCK_TURNS = 4              -- the army has not moved for this long: attack from where it stands
 local RALLY_RADIUS = 2             -- units wait this close to the rally point
@@ -114,10 +114,13 @@ local SETTLE_SEARCH_RADIUS = 7
 
 local TECH_PRIORITY = { "TECH_MINING", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_MASONRY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING",
 	-- A longer war needs better soldiers: crossbows, then men-at-arms.
-	"TECH_THE_WHEEL", "TECH_ENGINEERING", "TECH_MACHINERY", "TECH_POTTERY", "TECH_WRITING", "TECH_HORSEBACK_RIDING", "TECH_CURRENCY", "TECH_APPRENTICESHIP" }
+	"TECH_THE_WHEEL", "TECH_ENGINEERING", "TECH_MACHINERY", "TECH_POTTERY", "TECH_WRITING", "TECH_HORSEBACK_RIDING", "TECH_CURRENCY", "TECH_APPRENTICESHIP",
+	"TECH_STIRRUPS", "TECH_MATHEMATICS", "TECH_MILITARY_TACTICS" }
 -- Civs with cavalry of their own: chariots (strength 28, no resource needed) come first.
 local RIDER_TECH_PRIORITY = { "TECH_MINING", "TECH_THE_WHEEL", "TECH_MASONRY", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING",
-	"TECH_HORSEBACK_RIDING", "TECH_ENGINEERING", "TECH_MACHINERY" }
+	"TECH_HORSEBACK_RIDING", "TECH_ENGINEERING", "TECH_MACHINERY",
+	-- Then knights, men-at-arms and pikemen, not sailing and astrology.
+	"TECH_STIRRUPS", "TECH_WRITING", "TECH_CURRENCY", "TECH_APPRENTICESHIP", "TECH_MATHEMATICS", "TECH_MILITARY_TACTICS" }
 -- Straight to Political Philosophy: Oligarchy gives melee and anti-cavalry units +4 strength.
 local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_FOREIGN_TRADE", "CIVIC_STATE_WORKFORCE",
 	"CIVIC_EARLY_EMPIRE", "CIVIC_POLITICAL_PHILOSOPHY", "CIVIC_MILITARY_TRADITION",
@@ -170,6 +173,7 @@ local m_siegeSpots = {}            -- unitID -> plot next to the enemy capital i
 local m_siegeLogged = nil
 local m_over = false               -- the game has been won or lost
 local m_still = { turn = 0, n = 0, at = {} }   -- how long the gathering army has stood still, and where
+local m_clues = 0                  -- cities known of the rival whose capital is still hidden
 local m_refreshed = nil            -- turn on which all policy cards were put in again
 local m_rally = nil                -- { x, y, tx, ty }: where the army gathers for that target
 local m_assault = false            -- true: everybody advances; false: gather at the rally point
@@ -771,7 +775,9 @@ function FindStep(goal)
 					-- Poland v25 found the capital on turn 40, nearer than the city it had picked before, and marched past it
 					-- into the fire of both.
 					local beyond = not minor and goal and goal.capital and goal.sure and goal.distance < t.distance + STEP_GAIN
-						and not hard
+						-- Poland v27 marched past the capital, walled by then, to a lesser city just as walled and died in the
+						-- fire of both. Hard or not: elsewhere only if that is clearly the easier one.
+						and (not hard or o.walls > 0 or outlook.walls <= 0 and o.needed >= outlook.needed)
 					if beyond then
 						-- not a step towards the capital
 					elseif m_target == x .. "," .. y then
@@ -1901,7 +1907,24 @@ end
 
 -- The edge of the known world worth walking to: much to uncover, short walk, away from home
 -- (the enemy never starts next to us) and not where another explorer is going.
+-- The cities we know of a rival whose capital we have not seen yet.
+function CapitalClues()
+	local goal = FindGoal()
+	if not goal or goal.capital or goal.minor or not Players[goal.player] then return nil end
+	local out = {}
+	for _, city in Players[goal.player]:GetCities():Members() do
+		if PlayersVisibility[Me()]:IsRevealed(city:GetX(), city:GetY()) then out[#out + 1] = city end
+	end
+	return #out > 0 and out or nil
+end
+function NearestOf(cities, x, y)
+	local best = 1e9
+	for _, city in ipairs(cities) do best = math.min(best, Map.GetPlotDistance(city:GetX(), city:GetY(), x, y)) end
+	return best
+end
 function FindExplorePlot(unit)
+	local around = Try("clues", CapitalClues) or nil
+	if around and #around ~= m_clues then m_clues, m_exploring = #around, {} end   -- a new city: everybody looks there
 	local vis, home, others = PlayersVisibility[Me()], HomePlot(), {}
 	for _, u in Players[Me()]:GetUnits():Members() do
 		local goal = u:GetID() ~= unit:GetID() and m_exploring[u:GetID()]
@@ -1923,6 +1946,9 @@ function FindExplorePlot(unit)
 				local score = gain - 2 * d - (gain < EXPLORE_GAIN and 50 or 0)
 					+ math.min(2 * FAR_DISTANCE, Map.GetPlotDistance(home:GetX(), home:GetY(), x, y))
 				-- Their capital is known, the way there is not: look for it.
+				-- The capital is rarely far from their other cities: Poland v27 saw one on turn 35 and the capital, three
+				-- tiles from it, on turn 68, while its two explorers went on to the far end of the map.
+				if around then score = score - TOWARDS * NearestOf(around, x, y) end
 				if goal and goal.capital and not goal.sure then score = score - TOWARDS * Map.GetPlotDistance(goal.x, goal.y, x, y) end
 				for _, o in ipairs(others) do
 					score = score - 2 * math.max(0, EXPLORE_APART - Map.GetPlotDistance(o.x, o.y, x, y))

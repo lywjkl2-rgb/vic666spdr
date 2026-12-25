@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<Mod id="7b1d9c52-3f0e-4c57-9a86-52d0f1c6e2a4" version="27">
+<Mod id="7b1d9c52-3f0e-4c57-9a86-52d0f1c6e2a4" version="28">
   <Properties>
     <Name>Speedrun Bot</Name>
     <Description>Recommends your next moves on screen. Left-click the BOT button to switch between ADVISE and AUTO, right-click to turn it off.</Description>
