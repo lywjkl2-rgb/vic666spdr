@@ -1321,3 +1321,51 @@ def test_only_soldiers_while_the_attack_is_on(civ, war):
     row = civ.eval("(PlanProduction(Players[0], { CanProduce = function() return true end }))")
     kind = row["UnitType"] or row["BuildingType"]
     assert (kind in ("UNIT_WARRIOR", "UNIT_ARCHER", "UNIT_SPEARMAN", "UNIT_SWORDSMAN", "UNIT_HORSEMAN")) == war, kind
+
+
+def test_goes_for_the_capital_when_it_is_nearer_than_the_city_picked_before(civ):
+    # Poland v25: (33,15) was seen on turn 30, the capital only on turn 40, one tile nearer.
+    army(civ, 6)
+    civ.execute("""
+        AddEnemy(10, 15)
+        ENEMY_CITIES[2] = { GetX = function() return 11 end, GetY = function() return 18 end, GetDistrictID = function() return 7 end,
+            IsOriginalCapital = function() return false end }
+        W.turn = 40
+        IsFar = function() return true end
+        CAPITAL, STEP = FindCapital, FindStep
+        FindCapital = function() return NearestCity(function(p, city) return city == ENEMY_CITIES[2] end) end
+        FindStep = function() return nil end
+    """)
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    assert [e["at"] for e in events(civ) if e["ev"] == "target"] == ["11,18"]
+    civ.execute("FindCapital, FindStep = CAPITAL, STEP")
+    civ.eval("Run")(3)
+    assert [e["at"] for e in events(civ) if e["ev"] == "target"] == ["11,18", "10,15"]
+
+
+@pytest.mark.parametrize("income, first", [(0, "POLICY_CONSCRIPTION"), (12, "POLICY_URBAN_PLANNING")])
+def test_an_army_without_income_gets_conscription(civ, income, first):
+    army(civ, 7)
+    civ.execute(f"""Players[0].GetTreasury = function() return {{ GetGoldBalance = function() return 0 end,
+            GetGoldYield = function() return {income} + 8 end, GetTotalMaintenance = function() return 8 end }} end""")
+    assert civ.eval("PolicyPriority()[1]") == first
+
+
+@pytest.mark.parametrize("rider, name", [(True, "POLICY_MANEUVER"), (False, "POLICY_AGOGE")])
+def test_cavalry_civs_get_the_cavalry_policy(civ, rider, name):
+    civ.execute(f"IsRider = function() return {str(rider).lower()} end")
+    assert name in list(civ.eval("PolicyPriority()").values())
+
+
+def test_a_few_more_guards_do_not_call_off_the_city_state(civ):
+    # Poland v25 gathered for 17 turns before a city-state and left it at three guards.
+    army(civ, 7)
+    civ.execute("UNITS[1].x, UNITS[1].y = 0, 0; AddEnemy(11, 19); AddCityState(9, 14); W.turn = 24")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    assert [e["at"] for e in events(civ) if e["ev"] == "target"] == ["9,14"]
+    civ.execute("""local real = CityOutlook
+        CityOutlook = function(t) local o = real(t); if o and t.minor then o.needed = 9 end; return o end""")
+    civ.eval("Run")(4)
+    assert [e["at"] for e in events(civ) if e["ev"] == "target"] == ["9,14"]

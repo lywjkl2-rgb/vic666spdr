@@ -4,7 +4,7 @@
 -- It only reads what the player can see.
 -- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
 
-local VERSION = 25
+local VERSION = 26
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -15,6 +15,7 @@ local RUSH_CITIES = 1
 local OPENING_ARMY = 2             -- soldiers to have before that
 local OPENING_CITIES = 2
 local WAR_RESERVE = 10             -- soldiers beyond the number needed that are still trained while the attack is on
+local LOW_INCOME = 5              -- gold per turn below which the upkeep of the army comes first
 local WAR_GOLD = 4                 -- not with less gold than this: more soldiers could not be paid
 local OPENING_DISTANCE = 7
 local RUSH_UNTIL_TURN = 60         -- no win by then: expand to LATE_CITIES as well
@@ -178,6 +179,7 @@ local m_blind = nil                -- plot index of the enemy land we march on, 
 local m_found, m_foundAt = nil, nil   -- FindTarget's answer, and the m_clock it was worked out at
 local m_resting = {}               -- unitID -> has nowhere to explore until somebody moves
 local m_storm, m_stagedAt, m_staged = false, nil, 0   -- going in together; turn of the last arrival outside; how many
+local m_step = nil                 -- how the target looked last time, to log why it was dropped
 local m_rider = nil                -- does this civ have a cavalry unit of its own?
 local m_lastBuild = nil            -- the last attempt to build: one that did nothing is not repeated
 local m_noBuild = {}               -- "x,y" -> turn until which builders leave it alone
@@ -384,8 +386,36 @@ function DoCivic(player)
 end
 
 ------------------------------------------------------------------ government, policies, pantheon
+function Income(player)
+	return Try("income", function()
+		local treasury = player:GetTreasury()
+		if not treasury.GetGoldYield or not treasury.GetTotalMaintenance then return nil end
+		return treasury:GetGoldYield() - treasury:GetTotalMaintenance()
+	end)
+end
+
+-- Poland v25: eight chariots ate the whole income, and from turn 37 to 53 there was no gold at all. Conscription,
+-- known since turn 40, stayed behind Agoge, which does nothing for chariots; once adopted it brought 11 gold a turn.
+function PolicyPriority()
+	local player, first, list = Players[Me()], {}, {}
+	local conscription = GameInfo.Policies["POLICY_CONSCRIPTION"]
+	local active = conscription and Try("conscripted", function()
+		local culture = player:GetCulture()
+		for i = 0, culture:GetNumPolicySlots() - 1 do if culture:GetSlotPolicy(i) == conscription.Index then return true end end
+		return false
+	end)
+	local income = Income(player) or player:GetTreasury():GetGoldBalance()   -- an empty treasury says the same
+	if CountArmy(player) >= 5 and (active or income < LOW_INCOME) then first[1] = "POLICY_CONSCRIPTION" end
+	for _, name in ipairs(first) do list[#list + 1] = name end
+	for _, name in ipairs(POLICY_PRIORITY) do
+		if name == "POLICY_AGOGE" and IsRider() then name = "POLICY_MANEUVER" end
+		if name ~= first[1] then list[#list + 1] = name end
+	end
+	return list
+end
+
 function Rank(policyIndex)
-	for i, name in ipairs(POLICY_PRIORITY) do
+	for i, name in ipairs(PolicyPriority()) do
 		local row = GameInfo.Policies[name]
 		if row and row.Index == policyIndex then return i end
 	end
@@ -406,7 +436,7 @@ function PlanPolicies(player)
 		local current = culture:GetSlotPolicy(i)
 		if current == -1 or free then
 			local slot = GameInfo.GovernmentSlots[culture:GetSlotType(i)].GovernmentSlotType
-			local row = PickByPriority(GameInfo.Policies, POLICY_PRIORITY,
+			local row = PickByPriority(GameInfo.Policies, PolicyPriority(),
 				function(r)
 					return not used[r.Index] and culture:IsPolicyUnlocked(r.Index)
 						and not culture:IsPolicyObsolete(r.Index)
@@ -717,9 +747,16 @@ function FindStep(goal)
 				local o = t and t.sure and CityOutlook(t)
 				if o then
 					local easy = o.walls <= 0 and o.needed < LONG_SIEGE
-					if m_target == x .. "," .. y then
-						-- Finish what we started, unless it proves too strong before the war has begun.
-						if easy or (AtWarWith(id) and (o.walls <= 0 or CountRams(Players[Me()]) > 0)) then return t end
+					-- Poland v25 found the capital on turn 40, nearer than the city it had picked before, and marched past it
+					-- into the fire of both.
+					local beyond = not minor and goal and goal.capital and goal.sure and goal.distance <= t.distance
+						and not hard
+					if beyond then
+						-- not a step towards the capital
+					elseif m_target == x .. "," .. y then
+						-- Finish what we started, unless it proves too strong before the war has begun. Too strong is HARD:
+						-- with ASSAULT_UNITS at 8 any three guards made Poland drop a city-state after 17 turns of gathering.
+						if easy or (o.walls <= 0 and o.needed < HARD) or (AtWarWith(id) and (o.walls <= 0 or CountRams(Players[Me()]) > 0)) then return t end
 					elseif easy and (hard or IsFar(goal)) and (not atWar or AtWarWith(id)) then
 						local rest = goal and Map.GetPlotDistance(x, y, goal.x, goal.y)
 						local onWay = goal and rest < goal.distance and t.distance + rest <= goal.distance + STEP_DETOUR
@@ -1016,7 +1053,8 @@ end
 
 function AttackIsOn(player)
 	local target = m_assault and FindTarget()
-	return target and AtWarWith(target.player) and player:GetTreasury():GetGoldBalance() >= WAR_GOLD or false
+	return target and AtWarWith(target.player) 
+		and (player:GetTreasury():GetGoldBalance() >= WAR_GOLD or (Income(player) or 0) > 0) or false
 end
 
 function PlanProduction(player, queue)
@@ -1469,12 +1507,15 @@ function UpdatePhase(player)
 	m_outlook = nil
 	local key = target and target.x .. "," .. target.y
 	if key ~= m_target then            -- the city was taken, or a better one turned up: gather anew
+		local was = m_step
 		m_target, m_assault, m_committed = key, false, {}
 		m_targetOwner = target and target.player
-		Log("target", { at = key or "", minor = target and target.minor, distance = target and target.distance })
+		Log("target", { at = key or "", minor = target and target.minor, distance = target and target.distance,
+			was_needed = was and was.needed, was_defenders = was and was.defenders, was_walls = was and was.walls })
 	end
 	if not rally then m_assault, m_clearing = false, false return end
 	local outlook = CityOutlook(target)
+	m_step = outlook and { needed = outlook.needed, defenders = outlook.defenders, walls = outlook.walls }
 	local needed = outlook and outlook.needed or (target.city and ASSAULT_UNITS or LONG_SIEGE)
 	local rams = 0
 	for _, unit in player:GetUnits():Members() do
@@ -2923,7 +2964,7 @@ function LogState()
 		cities = CountCities(player), units = units,
 		science = player:GetTechs():GetScienceYield(),
 		culture = player:GetCulture():GetCultureYield(),
-		gold = player:GetTreasury():GetGoldBalance(),
+		gold = player:GetTreasury():GetGoldBalance(), income = Income(player),
 	})
 end
 

@@ -112,7 +112,7 @@ function P:GetTeam() return 0 end
 function P:GetCities() return members(CITIES) end
 function P:GetUnits() return members(UNITS) end
 function P:GetResources() return { IsResourceVisible = function() return not W.hidden end } end
-function P:GetTreasury() return { GetGoldBalance = function() return 10 end } end
+function P:GetTreasury() return { GetGoldBalance = function() return 10 end, GetGoldYield = function() return 14 end, GetTotalMaintenance = function() return 4 end } end
 function P:GetTechs()
 	if W.breakResearch then error("no such API") end
 	return { GetResearchingTech = function() return W.tech end, HasTech = function() return false end,
