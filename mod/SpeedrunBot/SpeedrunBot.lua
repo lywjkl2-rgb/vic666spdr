@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 31
+local VERSION = 32
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -36,6 +36,7 @@ RALLY_DISTANCE = 4           -- rally point's distance from the enemy capital
 RALLY_LIMIT = 14             -- and at most, where their borders keep us from getting closer
 RALLY_DETOUR = 5            -- movement points the usual rally point may cost beyond one in front of the border
 STEP_GAIN = 8                -- a lesser city of the enemy comes before the capital only if it is this much closer
+IDLE_GOLD = 150               -- with this much unspent, buy what there is money for instead of saving for the best
 CARRY_ON = 10                 -- units this close to a new target go straight on to it
 RAM_ESCORT = 2                -- soldiers next to a plot that make it safe for the ram during the attack
 RAM_SAFE = 1                  -- unless an enemy is this close to it
@@ -788,12 +789,18 @@ function FindStep(goal)
 						-- Poland v27 marched past the capital, walled by then, to a lesser city just as walled and died in the
 						-- fire of both. Hard or not: elsewhere only if that is clearly the easier one.
 						and (not hard or o.walls > 0 or outlook.walls <= 0 and o.needed >= outlook.needed)
+						-- v30 and v31 called off an attack that had just begun, for a capital too strong for those present.
+						and not (m_assault and m_target == x .. "," .. y and AtWarWith(id) and not CarryOn(Players[Me()], goal))
 					if beyond then
 						-- not a step towards the capital
 					elseif m_target == x .. "," .. y then
 						-- Finish what we started, unless it proves too strong before the war has begun. Too strong is HARD:
 						-- with ASSAULT_UNITS at 8 any three guards made Poland drop a city-state after 17 turns of gathering.
-						if easy or (o.walls <= 0 and o.needed < HARD) or (AtWarWith(id) and (o.walls <= 0 or CanBreach(Players[Me()]))) then return t end
+						-- But once a rival is known, a guarded city-state only costs time: Poland stood before an American
+						-- capital without walls on turn 45 in v25; from v26 on it took Hattusa first, came on turn 62 to 68,
+						-- and found walls and better soldiers.
+						local rival = minor and goal and not goal.minor and goal.city and goal.sure
+						if easy or (o.walls <= 0 and o.needed < HARD and not rival) or (AtWarWith(id) and (o.walls <= 0 or CanBreach(Players[Me()]))) then return t end
 					elseif easy and (hard or IsFar(goal)) and (not atWar or AtWarWith(id)) then
 						local rest = goal and Map.GetPlotDistance(x, y, goal.x, goal.y)
 						local onWay = goal and rest < goal.distance and t.distance + rest <= goal.distance + STEP_DETOUR
@@ -1023,7 +1030,8 @@ function BestMilitary(can)
 		if IsArmy(unit) and not IsRanged(unit) and UsesRam(UnitInfo(unit)) then party = party + 1 end
 	end
 	local outlook = target and CityOutlook(target)
-	local foot = outlook and (outlook.walls > 0 or (party < RAM_PARTY and ExpectsWalls(target)))
+	-- Riders go on with chariots until walls really stand: warriors for a ram that is not built yet are no help.
+	local foot = outlook and (outlook.walls > 0 or (party < RAM_PARTY and not IsRider() and ExpectsWalls(target)))
 	for row in GameInfo.Units() do
 		if row.FormationClass == "FORMATION_CLASS_LAND_COMBAT" and not row.MustPurchase and (not foot or UsesRam(row))
 			and (row.RangedCombat or 0) == 0 and (row.Bombard or 0) == 0
@@ -1061,6 +1069,12 @@ function PlanPurchase(player)
 			local queue = city:GetBuildQueue()
 			local function known(r) return queue:CanProduce(r.Hash, false, true) end
 			row = ram and known(ram) and ram or builder and known(builder) and builder or (archer and BestRanged(known)) or (not full and BestMilitary(known)) or nil
+		end
+		-- Poland v31 sat on 200 to 260 gold from turn 74 to 91, saving for a crossbowman while the front melted.
+		if row and not can(row) and not settle and not full and player:GetTreasury():GetGoldBalance() >= IDLE_GOLD then
+			local queue = city:GetBuildQueue()
+			local function now(r) return queue:CanProduce(r.Hash, false, true) and can(r) end
+			row = archer and BestRanged(now) or BestMilitary(now) or row
 		end
 		if row and can(row) then   -- save up rather than buy something weaker
 			p[CityCommandTypes.PARAM_UNIT_TYPE] = row.Hash

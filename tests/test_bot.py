@@ -1358,17 +1358,66 @@ def test_cavalry_civs_get_the_cavalry_policy(civ, rider, name):
     assert name in list(civ.eval("PolicyPriority()").values())
 
 
-def test_a_few_more_guards_do_not_call_off_the_city_state(civ):
-    # Poland v25 gathered for 17 turns before a city-state and left it at three guards.
+@pytest.mark.parametrize("known", [False, True])
+def test_a_guarded_city_state_is_left_only_for_a_known_rival(civ, known):
+    # Poland v25 left a city-state at three guards and stood before an American capital without walls on turn 45;
+    # v26 to v31 took the city-state first and came to walls 20 turns later.
     army(civ, 7)
     civ.execute("UNITS[1].x, UNITS[1].y = 0, 0; AddEnemy(11, 19); AddCityState(9, 14); W.turn = 24")
+    civ.execute(f"""
+        local realTarget, realOutlook = AsTarget, CityOutlook
+        AsTarget = function(p, x, y, city)
+            local t = realTarget(p, x, y, city)
+            if t and p:IsMajor() then t.sure = {str(known).lower()} end      -- the way there has been seen
+            return t
+        end
+        CityOutlook = function(t) local o = realOutlook(t); if o and t.minor and MORE then o.needed = 9 end; return o end
+    """)
     clicks(civ, 2)
     civ.eval("Run")(3)
     assert [e["at"] for e in events(civ) if e["ev"] == "target"] == ["9,14"]
-    civ.execute("""local real = CityOutlook
-        CityOutlook = function(t) local o = real(t); if o and t.minor then o.needed = 9 end; return o end""")
+    civ.execute("MORE = true")
     civ.eval("Run")(4)
-    assert [e["at"] for e in events(civ) if e["ev"] == "target"] == ["9,14"]
+    assert [e["at"] for e in events(civ) if e["ev"] == "target"] == ["9,14"] + ["11,19"] * known
+
+
+@pytest.mark.parametrize("rider, unit", [(True, "UNIT_HEAVY_CHARIOT"), (False, "UNIT_WARRIOR")])
+def test_riders_build_chariots_until_walls_stand(rider, unit):
+    lua = battle_scene()
+    lua.execute(f"""
+        SIM.turn, CITY.walls = 30, 0; IsRider = function() return {str(rider).lower()} end
+        ExpectsWalls = function() return true end
+    """)
+    lua.execute("""
+        local warrior = GameInfo.Units["UNIT_WARRIOR"]
+        local chariot = { UnitType = "UNIT_HEAVY_CHARIOT", FormationClass = warrior.FormationClass, Combat = 28, Cost = 32, PromotionClass = "PROMOTION_CLASS_HEAVY_CAVALRY" }
+        GameInfo = setmetatable({ Units = setmetatable({}, { __index = GameInfo.Units, __call = function()
+            local i = 0; return function() i = i + 1; return ({ warrior, chariot })[i] end end }) }, { __index = GameInfo })
+        BEST = BestMilitary(function() return true end)
+    """)
+    assert lua.eval("BEST.UnitType") == unit
+
+
+@pytest.mark.parametrize("gold, bought", [(200, True), (100, False)])
+def test_spends_idle_gold_on_what_it_can_afford(civ, gold, bought):
+    # Poland v31 kept 200 to 260 gold from turn 74 to 91, because a crossbowman cost more.
+    clicks(civ, 2)
+    civ.eval("Run")(2)           # the settler founds a city
+    civ.execute("AddEnemy(10, 15)")
+    civ.execute(f"""
+        local player = Players[0]
+        player.GetTreasury = function() return {{ GetGoldBalance = function() return {gold} end }} end
+        BestMilitary = function(can)
+            if can(GameInfo.Units["UNIT_SPEARMAN"]) then return GameInfo.Units["UNIT_SPEARMAN"] end
+            return can(GameInfo.Units["UNIT_WARRIOR"]) and GameInfo.Units["UNIT_WARRIOR"] or nil
+        end
+        WantsRanged, WantsRam, WantsBuilder, WantsSettler = function() end, function() end, function() end, function() end
+        local spear = GameInfo.Units["UNIT_SPEARMAN"].Hash
+        for _, city in player:GetCities():Members() do city.GetBuildQueue = function() return {{ CanProduce = function() return true end }} end end
+        CityManager.CanStartCommand = function(_, _, p) return p[1] ~= spear end
+        PLAN = PlanPurchase(player)
+    """)
+    assert civ.eval("PLAN and PLAN.row.UnitType") == ("UNIT_WARRIOR" if bought else None)
 
 
 def closed_land(civ):
