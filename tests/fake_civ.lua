@@ -278,3 +278,4 @@ end
 OPEN = {}
 ContextPtr = { LookUpControl = function(_, path) return { IsHidden = function() return not OPEN[path] end } end, SetHide = function() end, SetUpdate = function(_, f) Update = f end }
 function Run(seconds) for _ = 1, seconds * 10 do CLOCK = CLOCK + 0.1; Update(0.1) end end
+Players[0].GetTrade = function() return { GetNumOutgoingRoutes = function() return 0 end, GetOutgoingRouteCapacity = function() return 0 end } end

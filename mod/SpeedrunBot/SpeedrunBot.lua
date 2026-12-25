@@ -4,7 +4,7 @@
 -- It only reads what the player can see.
 -- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
 
-local VERSION = 23
+local VERSION = 24
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -23,6 +23,7 @@ local ASSAULT_UNITS = 8            -- healthy units at the rally point before we
 local MAX_NEEDED = 18              -- and at most, however strong the city
 local FIGHT_MARGIN = 5             -- strength the city turns out to have on top of the number shown
 local HEALING_ALLOWANCE = 1.5      -- damage to plan for, relative to the city's health
+local HARD = 12                    -- needing this many: look for an easier city first. Well above ASSAULT_UNITS, or any three guards will do
 local LONG_SIEGE = 9               -- needing this many units: bring a battering ram even without walls in sight
 local MIN_CITY_DAMAGE = 5          -- hitting a city for less (walls, no ram) only loses units
 local WAVE_UNITS = 2               -- reinforcements leave the rally point in groups of this size
@@ -117,7 +118,8 @@ local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_FOR
 	"CIVIC_GAMES_RECREATION", "CIVIC_MILITARY_TRAINING", "CIVIC_DEFENSIVE_TACTICS", "CIVIC_FEUDALISM", "CIVIC_MERCENARIES" }
 local POLICY_PRIORITY = { "POLICY_URBAN_PLANNING", "POLICY_AGOGE", "POLICY_PROFESSIONAL_ARMY", "POLICY_CONSCRIPTION", "POLICY_DISCIPLINE" }
 local GOVERNMENT_PRIORITY = { "GOVERNMENT_OLIGARCHY", "GOVERNMENT_CLASSICAL_REPUBLIC", "GOVERNMENT_AUTOCRACY" }
-local GOVERNOR_PRIORITY = { "GOVERNOR_THE_RESOURCE_MANAGER", "GOVERNOR_THE_EDUCATOR", "GOVERNOR_THE_DEFENDER" }
+local GOVERNOR_PRIORITY = { "GOVERNOR_THE_RESOURCE_MANAGER", "GOVERNOR_THE_EDUCATOR", "GOVERNOR_THE_DEFENDER",
+	"GOVERNOR_THE_BUILDER", "GOVERNOR_THE_MERCHANT", "GOVERNOR_THE_AMBASSADOR", "GOVERNOR_THE_CARDINAL" }
 local PANTHEON_PRIORITY = { "BELIEF_GOD_OF_THE_FORGE", "BELIEF_RELIGIOUS_SETTLEMENTS" }
 
 -- What to dedicate a new age to, and which promotion to take first; anything not listed comes last.
@@ -138,7 +140,7 @@ local TEXT = {
 	tick = "모드", advise = "추천", found_city = "도시 건설", research = "연구", civic = "제도",
 	production = "생산", policy = "정책", move = "이동", end_turn = "턴 종료",
 	war = "전쟁", attack = "공격", hunt = "적 유닛 정리", advance = "전진", muster = "집결", retreat = "후퇴", pillage = "약탈", forage = "약탈하러 이동",
-	explore = "탐험", make_room = "자리 비우기", evade = "재해 피하기", flee = "도주", rob = "교역로로 이동", plunder = "교역로 약탈", improve = "시설 건설", build_move = "건설하러 이동", capture = "민간 유닛 포획", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
+	explore = "탐험", trade = "교역로 개설", make_room = "자리 비우기", evade = "재해 피하기", flee = "도주", rob = "교역로로 이동", plunder = "교역로 약탈", improve = "시설 건설", build_move = "건설하러 이동", capture = "민간 유닛 포획", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
 }
 
 local OFF, ADVISE, AUTO = "OFF", "ADVISE", "AUTO"
@@ -694,7 +696,7 @@ function FindStep(goal)
 	if begun then return begun end
 	local atWar = goal and AtWarWith(goal.player)
 	local ram = outlook and outlook.walls > 0 and not walled   -- even with a ram, an open city nearby is quicker
-	local hard = outlook and (outlook.walls > 0 or outlook.needed >= LONG_SIEGE)
+	local hard = outlook and (outlook.walls > 0 or outlook.needed >= HARD)
 	if not m_assault and not hard and not IsFar(goal) then return nil end
 	local best
 	for _, p in ipairs(PlayerManager.GetAlive()) do
@@ -708,6 +710,8 @@ function FindStep(goal)
 				local x, y = city:GetX(), city:GetY()
 				local isGoal = goal and goal.x == x and goal.y == y
 				local t = not isGoal and AsTarget(p, x, y, city)
+				-- Greece v23 spent turns 31 to 41 on a city-state that would have broken away at once, and razed it.
+				if t and minor and m_target ~= x .. "," .. y and not StaysLoyal(x, y) then t = nil end
 				local o = t and t.sure and CityOutlook(t)
 				if o then
 					local easy = o.walls <= 0 and o.needed < LONG_SIEGE
@@ -961,6 +965,41 @@ function DoPurchase(player)
 	return true
 end
 
+-- Room for another trade route? Greece v23 had two and used none, and its gold stood at zero from turn 57 on.
+function WantsTrader(player)
+	return Try("wants_trader", function()
+		local trade, n = player:GetTrade(), 0
+		for _, unit in player:GetUnits():Members() do if UnitInfo(unit).MakeTradeRoute then n = n + 1 end end
+		local hash = GameInfo.Units["UNIT_TRADER"].Hash
+		for _, city in player:GetCities():Members() do
+			if city:GetBuildQueue():GetCurrentProductionTypeHash() == hash then n = n + 1 end
+		end
+		-- Traders on the road are units as well, so do not count their routes twice.
+		return math.max(n, trade:GetNumOutgoingRoutes()) < trade:GetOutgoingRouteCapacity()
+	end) or false
+end
+
+-- To a foreign city at peace with us for the gold, else between our own. Every try takes the next best.
+function PlanTrade(unit, try)
+	local list = {}
+	for _, p in ipairs(PlayerManager.GetAlive()) do
+		local id = p:GetID()
+		if id == Me() or not AtWarWith(id) and not (m_target and m_targetOwner == id) then
+			for _, city in p:GetCities():Members() do
+				local x, y = city:GetX(), city:GetY()
+				local params = { [UnitOperationTypes.PARAM_X0] = x, [UnitOperationTypes.PARAM_Y0] = y,
+					[UnitOperationTypes.PARAM_X1] = unit:GetX(), [UnitOperationTypes.PARAM_Y1] = unit:GetY() }
+				if CanOrder(unit, UnitOperationTypes.MAKE_TRADE_ROUTE, params) then
+					list[#list + 1] = { x = x, y = y, params = params, d = Distance(unit, { x = x, y = y }) + (id == Me() and 100 or 0) }
+				end
+			end
+		end
+	end
+	table.sort(list, function(a, b) return a.d < b.d end)
+	local to = list[try + 1]
+	return to and { name = "trade", op = UnitOperationTypes.MAKE_TRADE_ROUTE, params = to.params, goal = to.x .. "," .. to.y } or nil
+end
+
 -- A second city and one builder before the army grows. Not with a war on, and not next door to the enemy.
 function PlanOpening(player, can)
 	local target = FindTarget()
@@ -998,6 +1037,8 @@ function PlanProduction(player, queue)
 	local builder = GameInfo.Units["UNIT_BUILDER"]
 	if (idle or Turn() >= BUILDER_TURN) and not m_clearing and WantsBuilder(player) and can(builder) then return builder, "unit" end
 	if idle and target and WantsSettler(player, MAX_CITIES) and can(settler) then return settler, "unit" end
+	local trader = GameInfo.Units["UNIT_TRADER"]
+	if not m_clearing and CountArmy(player) >= OPENING_ARMY and can(trader) and WantsTrader(player) then return trader, "unit" end
 	local archer = WantsRanged(player) and BestRanged(can)
 	if archer then return archer, "unit" end
 	if best then return best, "unit" end
@@ -2403,6 +2444,9 @@ function PlanUnit(unit, tries)
 		elseif IsBuilder(unit) then
 			local plan = Try("plan_builder", function() return PlanBuilder(unit) end)
 			if plan then return plan end
+		elseif info.MakeTradeRoute then
+			local plan = Try("plan_trade", function() return PlanTrade(unit, tries) end)
+			if plan then return plan end
 		elseif IsRam(unit) then
 			local plan = Try("plan_ram", function() return PlanRam(unit) end)
 			if plan then return plan end
@@ -2539,6 +2583,7 @@ function LogApis()
 	local player = Players[Me()]
 	for name, get in pairs({
 		PlayerOperations = function() return PlayerOperations, "COMMEM" end, Congress = function() return PlayerOperations, "CONGRESS" end,
+		Operations = function() return UnitOperationTypes, "TRADE" end, Trade = function() return player:GetTrade() end,
 		Influence = function() return player:GetInfluence() end, Eras = function() return Game.GetEras() end,
 		Culture = function() return player:GetCulture(), "Gover" end, Destroy = function() return CityDestroyDirectives end,
 		Diplomacy = function() return DiplomacyManager end, WorldCongress = function() return Game.GetWorldCongress() end }) do
@@ -2560,6 +2605,8 @@ function PlanEnvoy(player)
 				if home then distance = math.min(distance, Map.GetPlotDistance(home.x, home.y, city:GetX(), city:GetY())) end
 			end
 			local score = 3 * math.min(sent, 3) - distance - (Suzerain(p) == Me() and 20 or 0)
+				-- One the enemy has won over fights us: Venice v23 besieged two of our cities until envoys turned it.
+				+ (Suzerain(p) >= 0 and Suzerain(p) ~= Me() and AtWarWith(Suzerain(p)) and 15 or 0)
 			if not best or score > bestScore then best, bestScore = id, score end
 		end
 	end

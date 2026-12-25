@@ -1270,3 +1270,38 @@ def test_waits_for_movement_that_comes_back_late(civ):
     civ.eval("Run")(15)
     ends = [e["seconds"] for e in events(civ) if e["ev"] == "end_turn"]
     assert ends[-1] >= 4.5 and any(e["ev"] == "moves_late" for e in events(civ))
+
+
+@pytest.mark.parametrize("guards, state, target", [(5, (6, 10), "10,15"), (9, (6, 9), "6,9"), (9, (9, 11), "10,15")])
+def test_goes_for_another_city_only_with_good_reason(civ, guards, state, target):
+    # Greece v23, turn 31: a few guards (needed 9), and the army at the gates turned round for a city-state that
+    # would have broken away at once. It came back on turn 55.
+    clicks(civ, 2)
+    civ.eval("Run")(3)                       # our first city
+    civ.execute(f"AddEnemy(10, 15); AddCityState{state}; W.turn = 14; for i = 0, {guards - 1} do AddEnemyUnit(8 + i % 5, 16 + math.floor(i / 5)) end")
+    civ.eval("Run")(5)
+    assert [e["at"] for e in events(civ) if e["ev"] == "target"][-1] == target
+
+
+TRADE = """
+UnitOperationTypes.PARAM_X0, UnitOperationTypes.PARAM_Y0, UnitOperationTypes.PARAM_X1, UnitOperationTypes.PARAM_Y1 = 31, 32, 33, 34
+UnitOperationTypes.MAKE_TRADE_ROUTE = "trade"
+ROUTES = {}
+Players[0].GetTrade = function() return { GetNumOutgoingRoutes = function() return #ROUTES end, GetOutgoingRouteCapacity = function() return 1 end } end
+local can, request = UnitManager.CanStartOperation, UnitManager.RequestOperation
+UnitManager.CanStartOperation = function(u, op, a, p, b) if op == "trade" then return #ROUTES == 0 and (p[31] ~= u:GetX() or p[32] ~= u:GetY()) end return can(u, op, a, p, b) end
+UnitManager.RequestOperation = function(u, op, p) if op == "trade" then ROUTES[1] = p[31] .. "," .. p[32]; u.moves = 0; u.ready = false else return request(u, op, p) end end
+"""
+
+
+def test_sends_traders_to_a_city_state_at_peace(civ):
+    civ.execute("AddEnemy(10, 15); AddCityState(6, 15); AddUnit(9, 'UNIT_TRADER', 5, 5);" + TRADE)
+    assert not civ.eval("WantsTrader(Players[0])")
+    clicks(civ, 2)
+    civ.eval("Run")(8)
+    assert civ.eval("ROUTES[1]") == "6,15", orders(civ, "trade")
+
+
+def test_wants_a_trader_for_a_free_route(civ):
+    civ.execute(TRADE)
+    assert civ.eval("WantsTrader(Players[0])")
