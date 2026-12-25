@@ -21,8 +21,10 @@ GameInfo.Units = rows({
 	{ UnitType = "UNIT_ARCHER", FormationClass = LAND, Combat = 15, RangedCombat = 25, Range = 2, Cost = 30, BaseMoves = 2, PromotionClass = "PROMOTION_CLASS_RANGED", turn = 21 },
 	{ UnitType = "UNIT_SPEARMAN", FormationClass = LAND, Combat = 25, Cost = 32, BaseMoves = 2, PromotionClass = SPEAR, turn = 35 },
 	{ UnitType = "UNIT_SWORDSMAN", FormationClass = LAND, Combat = 35, Cost = 45, BaseMoves = 2, PromotionClass = MELEE, turn = 50 },
+	{ UnitType = "UNIT_CATAPULT", FormationClass = LAND, Combat = 25, Bombard = 35, Range = 2, Cost = 60, BaseMoves = 2, PromotionClass = "PROMOTION_CLASS_SIEGE", turn = 48 },
 	{ UnitType = "UNIT_HORSEMAN", FormationClass = LAND, Combat = 36, Cost = 40, BaseMoves = 4, PromotionClass = "PROMOTION_CLASS_LIGHT_CAVALRY", turn = 999 },
 }, "UnitType")
+for row in GameInfo.Units() do row.Shot = row.RangedCombat or row.Bombard end
 
 -- ---------------------------------------------------------------- map (odd rows are shifted right, as in the game)
 local plots = {}
@@ -111,7 +113,7 @@ end
 
 local function bestMelee(side)
 	local best = 20
-	for _, u in ipairs(units[side]) do if not u.info.RangedCombat then best = math.max(best, u.info.Combat) end end
+	for _, u in ipairs(units[side]) do if not u.info.Shot then best = math.max(best, u.info.Combat) end end
 	return best
 end
 -- The numbers logged for Amsterdam: 13 without a garrison, 23 with a warrior inside.
@@ -126,7 +128,7 @@ local function strength(u, attacking)
 	if u.side == 1 then s = s + S.bonus elseif S.turn >= S.oligarchy then s = s + 4 end
 	return s
 end
-local function shot(u) return u.info.RangedCombat - u.damage / 10 + (u.level - 1) * 5 + (u.side == 1 and S.bonus or 0) end
+local function shot(u) return u.info.Shot - u.damage / 10 + (u.level - 1) * 5 + (u.side == 1 and S.bonus or 0) end
 local function damage(diff, luck) return math.floor(30 * math.exp(diff / 25) * (luck and 0.8 + 0.4 * rnd() or 1) + 0.5) end
 
 local SHOT_LOSS = 6   -- logged shots did 32 on average, the bare formula gives 41
@@ -139,22 +141,22 @@ local function clash(u, x, y, ranged, luck)
 	local foe = not c and occupant(plotAt(x, y))
 	if c and c.side ~= u.side then
 		local d = cityStrength(c)
-		local hit = damage((ranged and shot(u) - 17 or strength(u, true)) - d, luck)
+		local hit = damage((ranged and shot(u) - (u.info.Bombard and 0 or 17) or strength(u, true)) - d, luck)
 		local taken = ranged and 0 or damage(d - strength(u, true), luck)
 		if c.walls > 0 then
-			local onWalls = ranged and hit * 0.5 or hasRam(u.side, c) and hit or hit * 0.15
+			local onWalls = ranged and hit * (u.info.Bombard and 1 or 0.5) or hasRam(u.side, c) and hit or hit * 0.15
 			return taken, math.floor(hit * (1 - c.walls / S.wallHealth) * 0.5), math.floor(math.min(c.walls, onWalls)), c
 		end
 		return taken, hit, 0, c
 	elseif foe and foe.side ~= u.side then
-		if ranged then return 0, damage(shot(u) - SHOT_LOSS - strength(foe), luck), 0, foe end
+		if ranged then return 0, damage(shot(u) - (u.info.Bombard and 17 or 0) - SHOT_LOSS - strength(foe), luck), 0, foe end
 		return damage(strength(foe) - strength(u, true), luck), damage(strength(u, true) - strength(foe), luck), 0, foe
 	end
 end
 
 local R = CombatResultParameters
 CombatManager = { SimulateAttackInto = function(u, kind, x, y)
-	local taken, dealt, walls, foe = clash(u, x, y, kind == CombatTypes.RANGED)
+	local taken, dealt, walls, foe = clash(u, x, y, kind == CombatTypes.RANGED or kind == CombatTypes.BOMBARD)
 	if not taken then return nil end
 	local health = foe.health and 200 or 100
 	return { [R.ATTACKER] = { [R.DAMAGE_TO] = taken, [R.FINAL_DAMAGE_TO] = u.damage + taken, [R.MAX_HIT_POINTS] = 100 },
@@ -204,7 +206,7 @@ local function reachable(u)
 	for side = 0, 1 do for _, v in ipairs(units[side]) do
 		local p = plotAt(v.x, v.y)
 		if (v.info.FormationClass ~= LAND) == support or side ~= u.side then taken[p.i] = side == u.side and 1 or 2 end
-		if side ~= u.side and S.war and not v.info.RangedCombat and v.info.Combat > 0 then
+		if side ~= u.side and S.war and not v.info.Shot and v.info.Combat > 0 then
 			for _, n in pairs(p.near) do zone[n.i] = true end
 		end
 	end end
@@ -235,7 +237,7 @@ local function moveTo(u, p)
 		if i == p.i then
 			u.x, u.y, u.moves, u.acted, u.dug = p.x, p.y, left[i], true, 0
 			for _, foe in ipairs(units[1 - u.side]) do   -- zone of control ends the move
-				if S.war and foe.info.Combat > 0 and not foe.info.RangedCombat and dist(foe.x, foe.y, u.x, u.y) == 1 then u.moves = 0 end
+				if S.war and foe.info.Combat > 0 and not foe.info.Shot and dist(foe.x, foe.y, u.x, u.y) == 1 then u.moves = 0 end
 			end
 			see()
 			return true
@@ -275,7 +277,7 @@ local function makeCity(side, x, y)
 	local queue = { GetCurrentProductionTypeHash = function() return c.prod end,
 		CanProduce = function(_, hash)
 			local row = GameInfo.Units[hash - 1001]
-			return row and row.Hash == hash and S.turn >= (row.turn or 1) and not S.building or false end }
+			return row and row.Hash == hash and S.turn >= (row.turn or 1) and not S.building and not (S.noRam and row.UnitType == "UNIT_BATTERING_RAM") or false end }
 	function c:GetBuildQueue() return queue end
 	local district = { IsUnderSiege = function() return c.siege or false end, GetDefenseStrength = function() return cityStrength(c) end,
 		GetMaxDamage = function(_, kind) return kind == 1 and (c.walls > 0 and S.wallHealth or 0) or 200 end,
@@ -293,7 +295,7 @@ UnitManager = {
 		if op == "promote" and u.promo then u.promo, u.level, u.damage, u.moves, u.ready = false, u.level + 1, math.max(0, u.damage - 50), 0, false end end,
 	CanStartOperation = function(u, op, _, p)
 		if u.moves <= 0 and op ~= U.FORTIFY and op ~= U.SKIP_TURN then return false end
-		if op == U.RANGE_ATTACK then return u.info.RangedCombat ~= nil and dist(u.x, u.y, p.x, p.y) <= u.info.Range and sees(u, p.x, p.y) end
+		if op == U.RANGE_ATTACK then return u.info.Shot ~= nil and not (u.info.Bombard and u.moves < u.info.BaseMoves) and dist(u.x, u.y, p.x, p.y) <= u.info.Range and sees(u, p.x, p.y) end
 		if op == U.MOVE_TO then
 			if p.mod then return true end
 			for _, i in ipairs((reachable(u))) do if plots[i].x == p.x and plots[i].y == p.y then return true end end
@@ -355,12 +357,12 @@ local function enemyTurn()
 	if guard and not stays then guard = nil end
 	if S.war and close <= 3 and not guard and stays then
 		for _, u in ipairs(list) do
-			if not guard and not u.info.RangedCombat and dist(u.x, u.y, c.x, c.y) <= 2 and moveTo(u, plotAt(c.x, c.y)) then guard = u; u.moves = 0 end
+			if not guard and not u.info.Shot and dist(u.x, u.y, c.x, c.y) <= 2 and moveTo(u, plotAt(c.x, c.y)) then guard = u; u.moves = 0 end
 		end
 	end
 	for _, u in ipairs(list) do
 		if u.damage < 100 and S.war and not S.over then
-			local range = u.info.RangedCombat and u.info.Range or 1
+			local range = u.info.Shot and u.info.Range or 1
 			local spots = { { p = plotAt(u.x, u.y), rest = u.moves } }
 			if u ~= guard then
 				local out, left = reachable(u)
@@ -372,7 +374,7 @@ local function enemyTurn()
 				if s.rest > 0 then
 					for _, foe in ipairs(units[0]) do
 						if foe.info.Combat > 0 and dist(s.p.x, s.p.y, foe.x, foe.y) <= range and dist(foe.x, foe.y, c.x, c.y) <= S.chase then
-							local taken, dealt = clash(u, foe.x, foe.y, u.info.RangedCombat ~= nil)
+							local taken, dealt = clash(u, foe.x, foe.y, u.info.Shot ~= nil)
 							if taken then
 								local score = dealt - S.caution * taken + (foe.damage + dealt >= 100 and 100 or 0) + 0.3 * foe.damage + s.p.bonus
 								if u.damage + taken >= 100 or (weak and taken > 0 and foe.damage + dealt < 100) then score = -1 end
@@ -384,7 +386,7 @@ local function enemyTurn()
 			end
 			if best and rnd() < S.aggression then
 				if best.s.p.i == plotAt(u.x, u.y).i or moveTo(u, best.s.p) then
-					if u.moves > 0 or best.s.rest > 0 then fight(u, best.foe.x, best.foe.y, u.info.RangedCombat ~= nil) end
+					if u.moves > 0 or best.s.rest > 0 then fight(u, best.foe.x, best.foe.y, u.info.Shot ~= nil) end
 				end
 			elseif u ~= guard then
 				-- Towards the nearest of us, or home to heal.
@@ -426,7 +428,7 @@ local function siege(c)
 	for _, n in pairs(plotAt(c.x, c.y).near) do
 		if not n.wall then
 			local held = false
-			for _, u in ipairs(units[1 - c.side]) do if u.info.Combat > 0 and not u.info.RangedCombat and dist(u.x, u.y, n.x, n.y) <= 1 then held = true end end
+			for _, u in ipairs(units[1 - c.side]) do if u.info.Combat > 0 and not u.info.Shot and dist(u.x, u.y, n.x, n.y) <= 1 then held = true end end
 			if not held then return false end
 		end
 	end

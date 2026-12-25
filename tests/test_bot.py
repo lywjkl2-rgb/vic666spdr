@@ -400,7 +400,7 @@ def test_stronger_city_needs_more_units(civ):
     civ.execute("W.defence = 33")
     clicks(civ, 2)
     civ.eval("Run")(10)
-    assert not civ.eval("W.war") and "집결 6/13" in civ.eval("LABEL.StatusLabel")
+    assert not civ.eval("W.war") and "집결 6/1" in civ.eval("LABEL.StatusLabel")
     civ.execute("for i = 20, 27 do AddUnit(i, 'UNIT_WARRIOR', 6, 11) end")
     civ.eval("Run")(10)
     assert civ.eval("W.war")
@@ -413,7 +413,7 @@ def test_walls_wait_for_a_ram_which_never_walks_alone(civ):
     civ.execute("W.walls = 100")
     clicks(civ, 2)
     civ.eval("Run")(10)
-    assert not civ.eval("W.war") and "공성추 필요" in civ.eval("LABEL.StatusLabel")
+    assert not civ.eval("W.war") and "공성 무기 필요" in civ.eval("LABEL.StatusLabel")
     civ.execute("AddUnit(50, 'UNIT_BATTERING_RAM', 6, 11)")
     civ.eval("Run")(15)
     assert civ.eval("W.war") and orders(civ, "escort") and orders(civ, "attack")
@@ -1452,3 +1452,46 @@ def test_explorers_look_for_the_capital_near_the_cities_they_know(civ):
         return civ.eval("Map.GetPlotDistance(m[1], m[2], 10, 15)")
     near = goal()
     assert near <= 3, near
+
+
+@pytest.mark.parametrize("kind, n, goes", [("UNIT_ARCHER", 6, True), ("UNIT_ARCHER", 3, False), ("UNIT_CATAPULT", 2, True)])
+def test_archers_and_catapults_attack_walls_without_a_ram(kind, n, goes):
+    # Poland v28: 36 units stood before 50 points of wall for 17 turns, because the ram was gone.
+    lua = battle_scene()
+    lua.execute("CITY.walls = 50; SIM.noRam, SIM.wallTurn = true, 1")
+    lua.execute(f"""
+        for i = 1, 8 do Put(0, "UNIT_WARRIOR", -4 - i % 2, i - 4) end
+        for i = 1, {n} do Put(0, "{kind}", -5, i - 3) end
+    """)
+    lua.execute("SHOTS = Firepower(Players[0]); BREACH = CanBreach(Players[0])")
+    assert lua.eval("BREACH") == goes
+
+
+@pytest.mark.parametrize("walls, ram, item", [(50, False, "UNIT_CATAPULT"), (50, True, "UNIT_BATTERING_RAM"), (0, False, None)])
+def test_catapults_where_no_ram_is_to_be_had(walls, ram, item):
+    lua = battle_scene()
+    lua.execute(f"""
+        CITY.walls, SIM.turn = {walls}, 60
+        for i = 1, 8 do Put(0, "UNIT_WARRIOR", -4 - i % 2, i - 4) end
+        PlanOpening, WantsSettler = function() end, function() return false end
+        BUILT = PlanProduction(Players[0], {{ CanProduce = function(_, hash) return {str(ram).lower()} or hash ~= GameInfo.Units["UNIT_BATTERING_RAM"].Hash end }})
+    """)
+    built = lua.eval("BUILT.UnitType")
+    assert built == item if item else built not in ("UNIT_CATAPULT", "UNIT_BATTERING_RAM")
+
+
+def test_does_not_wait_for_ever_for_the_last_soldiers(civ):
+    army(civ, 9)
+    place(civ, *AT_RALLY, (5, 10), (5, 12), (7, 12))
+    civ.execute("""
+        W.turn = 40
+        local real = CityOutlook
+        CityOutlook = function(t) local o = real(t); if o then o.needed = 18 end; return o end
+        StoodStill = function() return 0 end
+    """)
+    clicks(civ, 2)
+    for turn in range(40, 62):
+        civ.execute(f"W.turn = {turn}")
+        civ.eval("Run")(4)
+    war = [e["turn"] for e in events(civ) if e["ev"] == "phase" and e["assault"]]
+    assert war and 50 <= war[0] <= 56, war

@@ -49,7 +49,7 @@ CityCommandTypes = { PARAM_UNIT_TYPE = 1, PARAM_MILITARY_FORMATION_TYPE = 2, PAR
 POPUPS_CLOSED = 0
 LuaEvents = { SpeedrunBot_ClosePopups = function() POPUPS_CLOSED = POPUPS_CLOSED + 1 end }
 UnitOperationMoveModifiers = { ATTACK = 16, MOVE_IGNORE_UNEXPLORED_DESTINATION = 64 }
-CombatTypes = { RANGED = 1 }
+CombatTypes = { RANGED = 1, BOMBARD = 2 }
 CombatResultParameters = { ATTACKER = 1, DEFENDER = 2, DAMAGE_TO = 3, FINAL_DAMAGE_TO = 4, MAX_HIT_POINTS = 5, ID = 6, DEFENSE_DAMAGE_TO = 7 }
 UnitCommandTypes = { PROMOTE = "promote", UPGRADE = "upgrade", PARAM_PROMOTION_TYPE = 1 }
 UnitOperationResults = { IMPROVEMENTS = 1, BEST_IMPROVEMENT = 2 }
