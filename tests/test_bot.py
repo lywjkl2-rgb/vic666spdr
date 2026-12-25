@@ -20,7 +20,8 @@ def civ():
     # The scenes below are built around a force of six; the mod's own number is tuned and moves.
     code, n = re.subn(r"^ASSAULT_UNITS = \d+", "ASSAULT_UNITS = 6", (MOD / "SpeedrunBot.lua").read_text(), flags=re.M)
     assert n == 1
-    lua.execute(code)
+    # Most scenes are about the rush; those about growing first set GROW_TURN back.
+    lua.execute(code + "\nGROW_TURN = 999")
     return lua
 
 
@@ -1593,3 +1594,183 @@ def test_the_wounded_stay_and_heal_on_a_flood_plain(civ):
         end
     """)
     assert healthy and not civ.eval("PlanEvade(UNIT) ~= nil")
+
+
+GROWTH = """
+    GROW_TURN, W.turn = 15, 20
+    GOOD = function(x, y) return true end           -- grassland there, tundra elsewhere
+    GameInfo.Yields = { YIELD_FOOD = { Index = 0 }, YIELD_PRODUCTION = { Index = 1 }, YIELD_GOLD = { Index = 2 }, YIELD_SCIENCE = { Index = 3 } }
+    local function rows(list, key)
+        local t = {}
+        for i, r in ipairs(list) do r.Index = i - 1; r.Hash = 5000 + i + (key == "DistrictType" and 100 or key == "T" and 200 or 0); r.Name = r[key]; t[r[key]] = r; t[i - 1] = r end
+        return setmetatable(t, { __call = function() local i = 0; return function() i = i + 1; return list[i] end end })
+    end
+    GameInfo.Districts = rows({ { DistrictType = "DISTRICT_CAMPUS" }, { DistrictType = "DISTRICT_ENCAMPMENT" }, { DistrictType = "DISTRICT_SEOWON" } }, "DistrictType")
+    GameInfo.Buildings = rows({ { BuildingType = "BUILDING_MONUMENT" }, { BuildingType = "BUILDING_LIBRARY" }, { BuildingType = "BUILDING_BARRACKS" } }, "BuildingType")
+    GameInfo.UnitCommands = rows({ { T = "UNITCOMMAND_ACTIVATE_GREAT_PERSON" } }, "T")
+    CityOperationTypes.PARAM_DISTRICT_TYPE, CityOperationTypes.PARAM_X, CityOperationTypes.PARAM_Y = 11, 12, 13
+    CityOperationResults = { PLOTS = 1 }
+    PLOTS = { 6 * 20 + 5, 6 * 20 + 6 }
+    CityManager.GetOperationTargets = function() return { PLOTS } end
+    BUILT, BROKEN, SENT = {}, {}, {}
+    CityManager.RequestOperation = function(c, _, p) SENT[#SENT + 1] = { unit = p[1], building = p[2], district = p[11], x = p[12], y = p[13] }; c.prod = p[1] or p[2] or p[11] end
+    local byIndex = Map.GetPlotByIndex
+    Map.GetPlotByIndex = function(i)
+        local p = byIndex(i)
+        function p.GetYield(_, y) return y == 0 and (GOOD(p.GetX(), p.GetY()) and 3 or 1) or 0 end
+        function p.IsCoastalLand() return false end
+        function p.IsFreshWater() return GOOD(p.GetX(), p.GetY()) end
+        function p.GetAdjacencyYield(_, _, _, _, y) return y == 3 and i == PLOTS[2] and 3 or 0 end
+        return p
+    end
+    function Equip()
+        for _, c in Players[0]:GetCities():Members() do
+            c.GetDistricts = function() return { HasDistrict = function(_, i) return BUILT[GameInfo.Districts[i].DistrictType] or false end,
+                IsPillaged = function(_, i) return BROKEN[GameInfo.Districts[i].DistrictType] or false end } end
+            c.GetBuildings = function() return { HasBuilding = function(_, i) return BUILT[GameInfo.Buildings[i].BuildingType] or false end,
+                IsPillaged = function(_, i) return BROKEN[GameInfo.Buildings[i].BuildingType] or false end } end
+            c.GetBuildQueue = function() return { GetCurrentProductionTypeHash = function() return c.prod end, CanProduce = function(_, hash)
+                for name in pairs(BUILT) do local r = GameInfo.Districts[name] or GameInfo.Buildings[name]; if r and r.Hash == hash then return BROKEN[name] or false end end
+                return hash ~= GameInfo.Districts.DISTRICT_SEOWON.Hash or SEOUL or false end } end
+        end
+    end
+"""
+
+
+def growing(civ, soldiers=5):
+    """One city at (5,5) and an army; the rival has not been found."""
+    clicks(civ, 2)
+    civ.eval("Run")(2)
+    civ.execute(GROWTH)
+    for i in range(soldiers):
+        civ.execute(f'AddUnit({30 + i}, "UNIT_WARRIOR", {i}, 1)')
+    civ.execute("Equip(); m_test = FindTarget(); Fire('LocalPlayerTurnBegin'); CITIES[1].prod = 0")
+
+
+def plan(civ):
+    civ.execute("ROW, KIND, PLOT = PlanProduction(Players[0], CITIES[1]:GetBuildQueue(), CITIES[1])")
+    return civ.eval("ROW.UnitType or ROW.BuildingType or ROW.DistrictType")
+
+
+def test_grows_when_no_rival_is_near(civ):
+    growing(civ)
+    civ.eval("Run")(1)
+    assert civ.eval("IsGrowing()") and civ.eval("FindTarget()") is None
+    assert [e["on"] for e in events(civ) if e["ev"] == "growth"] == [True]
+
+
+@pytest.mark.parametrize("turn, city, on", [(20, (10, 15), False), (20, (18, 19), True), (40, (10, 15), True)])
+def test_rushes_only_what_is_near_and_known_early(civ, turn, city, on):
+    clicks(civ, 2)
+    civ.eval("Run")(2)
+    civ.execute(f"GROW_TURN, W.turn = 15, 20; RUSH_DISTANCE = 12; Fire('LocalPlayerTurnBegin'); FindTarget(); AddEnemy{city}; W.turn = {turn}; Fire('LocalPlayerTurnBegin'); m = FindTarget()")
+    assert civ.eval("IsGrowing()") == on
+
+
+def test_growth_ends_with_an_army_and_crossbows(civ):
+    growing(civ, 10)
+    assert civ.eval("IsGrowing()")
+    civ.execute("""
+        AddEnemy(18, 19)
+        GameInfo.Technologies.TECH_MACHINERY = { Index = 99 }
+        local techs = Players[0]:GetTechs()
+        Players[0].GetTechs = function() techs.HasTech = function(_, i) return i == 99 end; return techs end
+        Fire('LocalPlayerTurnBegin')
+    """)
+    civ.eval("FindTarget()")
+    assert not civ.eval("IsGrowing()") and [e["why"] for e in events(civ) if e["ev"] == "growth"] == ["far", "strong"]
+
+
+def test_settler_walks_to_good_land_and_founds_there(civ):
+    # Poland v32 founded on the first plot allowed: rows 0 and 4 at the edge of the map, in the tundra.
+    growing(civ)
+    civ.execute("""
+        GOOD = function(x, y) return x >= 10 and y >= 8 end
+        m_none = nil; Fire('LocalPlayerTurnBegin')
+        AddUnit(60, "UNIT_SETTLER", 9, 5); SETTLER = Players[0]:GetUnits():FindID(60)
+        SITE, WORTH = FindCitySite(SETTLER); FIRST = PlanUnit(SETTLER, 0).name
+    """)
+    assert civ.eval("SITE.GetX()") >= 10 and civ.eval("SITE.GetY()") >= 8 and civ.eval("WORTH") >= 14
+    assert civ.eval("FIRST") == "move"
+    civ.execute("SETTLER.x, SETTLER.y = SITE.GetX(), SITE.GetY(); THEN = PlanUnit(SETTLER, 0).name")
+    assert civ.eval("THEN") == "found_city"
+
+
+@pytest.mark.parametrize("good, wanted", [("true", True), ("false", False)])
+def test_no_settlers_for_the_tundra(civ, good, wanted):
+    growing(civ)
+    civ.execute(f"GOOD = function() return {good} end; Fire('LocalPlayerTurnBegin')")
+    assert civ.eval("WantsSettler(Players[0])") == wanted
+
+
+def test_growing_city_builds_campus_library_and_encampment(civ):
+    growing(civ, 2)
+    civ.execute("WantsSettler, WantsBuilder, WantsTrader = function() return false end, function() return false end, function() return false end")
+    done = []
+    for _ in range(6):
+        item = plan(civ)
+        done.append(item)
+        if item.startswith("UNIT"):
+            for i in range(3):
+                civ.execute(f'AddUnit({70 + i}, "UNIT_WARRIOR", {i}, 3)')
+        else:
+            civ.execute(f'BUILT["{item}"] = true')
+    assert done == ["BUILDING_MONUMENT", "DISTRICT_CAMPUS", "BUILDING_LIBRARY", "UNIT_ARCHER", "DISTRICT_ENCAMPMENT", "BUILDING_BARRACKS"]
+
+
+def test_campus_goes_where_the_neighbours_help(civ):
+    growing(civ)
+    civ.execute("""WantsSettler, WantsBuilder = function() return false end, function() return false end
+        BUILT.BUILDING_MONUMENT = true""")
+    civ.eval("Run")(8)
+    sent = civ.eval("SENT[1]")
+    assert (sent["district"], sent["x"], sent["y"]) == (civ.eval("GameInfo.Districts.DISTRICT_CAMPUS.Hash"), 6, 6)
+    assert report.summarise(events(civ))["errors"] == []
+
+
+def test_uses_the_district_of_its_own_civ(civ):
+    growing(civ)
+    civ.execute("""WantsSettler, WantsBuilder = function() return false end, function() return false end
+        BUILT.BUILDING_MONUMENT, SEOUL = true, true
+        GameInfo.DistrictReplaces = function() local list = { { CivUniqueDistrictType = "DISTRICT_SEOWON", ReplacesDistrictType = "DISTRICT_CAMPUS" } }
+            local i = 0; return function() i = i + 1; return list[i] end end""")
+    assert plan(civ) == "DISTRICT_SEOWON"
+
+
+def test_city_mends_what_was_pillaged_first(civ):
+    growing(civ)
+    civ.execute("BUILT.DISTRICT_CAMPUS, BROKEN.DISTRICT_CAMPUS = true, true")
+    assert plan(civ) == "DISTRICT_CAMPUS" and civ.eval("PLOT") is None
+
+
+def test_builder_repairs_a_wrecked_farm(civ):
+    clicks(civ, 2)
+    civ.eval("Run")(2)
+    civ.execute('OWNED["6,6"], FARMS["6,6"], PILLAGED["6,6"] = 0, 1, true; AddUnit(40, "UNIT_BUILDER", 6, 6)')
+    civ.eval("Run")(3)
+    assert "repair" in requests(civ) and not civ.eval('PILLAGED["6,6"]')
+    assert civ.eval("PlotValue(Map.GetPlot(6, 6))") is None
+
+
+def test_recruits_whoever_can_be_had(civ):
+    civ.execute("GREAT = { { Individual = 0, may = true }, { Individual = 5, may = false } }")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    assert requests(civ).count("recruit") == 1
+    assert [(e["who"], e["class"]) for e in events(civ) if e["ev"] == "recruit"] == [("GREAT_PERSON_INDIVIDUAL_SUN_TZU", "GREAT_PERSON_CLASS_GENERAL")]
+
+
+def test_scientist_goes_to_the_campus_and_is_used(civ):
+    growing(civ)
+    civ.execute("""
+        AddUnit(50, "UNIT_GREAT_SCIENTIST", 5, 5); G = Players[0]:GetUnits():FindID(50)
+        local info = UnitInfo
+        UnitInfo = function(u) if u == G then return { UnitType = "UNIT_GREAT_SCIENTIST", Combat = 0, FormationClass = "FORMATION_CLASS_CIVILIAN" } end; return info(u) end
+        G.GetGreatPerson = function() return { GetActivationHighlightPlots = function() return { 8 * 20 + 5 } end } end
+        USE = GameInfo.UnitCommands.UNITCOMMAND_ACTIVATE_GREAT_PERSON.Hash
+        local may = UnitManager.CanStartCommand
+        UnitManager.CanStartCommand = function(u, c, ...) if c == USE then return u.x == 5 and u.y == 8 end; return may(u, c, ...) end
+        FIRST = PlanUnit(G, 0); G.y = 8; THEN = PlanUnit(G, 0)
+    """)
+    assert civ.eval("FIRST.name") == "great_move"
+    assert civ.eval("THEN.name") == "great" and civ.eval("THEN.command == USE")

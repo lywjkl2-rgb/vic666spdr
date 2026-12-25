@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 32
+local VERSION = 33
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -36,6 +36,16 @@ RALLY_DISTANCE = 4           -- rally point's distance from the enemy capital
 RALLY_LIMIT = 14             -- and at most, where their borders keep us from getting closer
 RALLY_DETOUR = 5            -- movement points the usual rally point may cost beyond one in front of the border
 STEP_GAIN = 8                -- a lesser city of the enemy comes before the capital only if it is this much closer
+-- A rush wins against a capital 12 plots away and nearer; at 18 plots it failed in all seven games of Poland. Then grow first.
+GROW_TURN = 15                -- no capital within RUSH_DISTANCE known by then: cities, campuses and an encampment first
+RUSH_DISTANCE = 14
+RUSH_KNOWN_BY = 30            -- one found this near before that turn is rushed after all
+GROW_CITIES = 5
+GROW_ARMY = 3                 -- soldiers before the first campus; one more for each city later
+GROW_UNTIL = 75               -- march by then, whatever has been researched
+GROW_FORCE = 10               -- soldiers to have, with crossbows known, to march earlier
+SITE_LEAST = 14               -- a city site worth less is not worth a settler (dry plains 16, tundra on a river 10)
+SITE_PLOTS = 7                -- a city lives off its best few plots
 IDLE_GOLD = 150               -- with this much unspent, buy what there is money for instead of saving for the best
 CARRY_ON = 10                 -- units this close to a new target go straight on to it
 RAM_ESCORT = 2                -- soldiers next to a plot that make it safe for the ram during the attack
@@ -118,9 +128,9 @@ BUILDER_TURN = 30             -- from here on, or once the army is big enough, s
 CITIES_PER_BUILDER = 2
 NO_BUILD_TURNS = 15          -- how long to leave a plot alone where the game offered no improvement
 -- What improving a plot is worth: iron and horses make better units possible.
-local PLOT_VALUE = { strategic = 30, resource = 15, hills = 8, flat = 5 }
+local PLOT_VALUE = { repair = 20, strategic = 30, resource = 15, hills = 8, flat = 5 }
 MIN_CITY_DISTANCE = 4
-SETTLE_SEARCH_RADIUS = 7
+SETTLE_SEARCH_RADIUS = 9
 
 local TECH_PRIORITY = { "TECH_MINING", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_MASONRY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING",
 	-- A longer war needs better soldiers: crossbows, then men-at-arms.
@@ -131,6 +141,9 @@ local RIDER_TECH_PRIORITY = { "TECH_MINING", "TECH_THE_WHEEL", "TECH_MASONRY", "
 	"TECH_HORSEBACK_RIDING", "TECH_ENGINEERING", "TECH_MACHINERY",
 	-- Then knights, men-at-arms and pikemen, not sailing and astrology.
 	"TECH_STIRRUPS", "TECH_WRITING", "TECH_CURRENCY", "TECH_APPRENTICESHIP", "TECH_MATHEMATICS", "TECH_MILITARY_TACTICS" }
+local GROW_TECHS = { "TECH_MINING", "TECH_POTTERY", "TECH_WRITING", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_BRONZE_WORKING", "TECH_CURRENCY",
+	"TECH_THE_WHEEL", "TECH_IRON_WORKING", "TECH_MASONRY", "TECH_ENGINEERING", "TECH_MACHINERY", "TECH_HORSEBACK_RIDING", "TECH_APPRENTICESHIP",
+	"TECH_STIRRUPS", "TECH_MATHEMATICS", "TECH_EDUCATION", "TECH_MILITARY_TACTICS" }
 -- Straight to Political Philosophy: Oligarchy gives melee and anti-cavalry units +4 strength.
 local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_FOREIGN_TRADE", "CIVIC_STATE_WORKFORCE",
 	"CIVIC_EARLY_EMPIRE", "CIVIC_POLITICAL_PHILOSOPHY", "CIVIC_MILITARY_TRADITION",
@@ -160,7 +173,7 @@ local TEXT = {
 	tick = "모드", advise = "추천", found_city = "도시 건설", research = "연구", civic = "제도",
 	production = "생산", policy = "정책", move = "이동", end_turn = "턴 종료",
 	war = "전쟁", attack = "공격", hunt = "적 유닛 정리", advance = "전진", muster = "집결", retreat = "후퇴", pillage = "약탈", forage = "약탈하러 이동",
-	explore = "탐험", trade = "교역로 개설", make_room = "자리 비우기", evade = "재해 피하기", flee = "도주", rob = "교역로로 이동", plunder = "교역로 약탈", improve = "시설 건설", build_move = "건설하러 이동", capture = "민간 유닛 포획", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
+	explore = "탐험", trade = "교역로 개설", make_room = "자리 비우기", evade = "재해 피하기", flee = "도주", rob = "교역로로 이동", plunder = "교역로 약탈", improve = "시설 건설", build_move = "건설하러 이동", repair = "시설 수리", great = "위인 사용", great_move = "위인 이동", capture = "민간 유닛 포획", defend = "도시 방어", escort = "공성추 이동", fortify = "방어 태세", skip = "턴 넘기기",
 }
 
 local OFF, ADVISE, AUTO = "OFF", "ADVISE", "AUTO"
@@ -184,6 +197,8 @@ local m_siegeLogged = nil
 local m_over = false               -- the game has been won or lost
 local m_still = { turn = 0, n = 0, at = {} }   -- how long the gathering army has stood still, and where
 local m_stall = {}                 -- { key, health, since }: how long the attack has not hurt the city
+local m_growth = nil               -- nil: undecided, true: growing, false: done with it or never needed
+local m_sites = { value = {}, claim = {} }   -- plot index -> worth as a city site this turn; settler -> plot it is going to
 local m_clues = 0                  -- cities known of the rival whose capital is still hidden
 local m_refreshed = nil            -- turn on which all policy cards were put in again
 local m_rally = nil                -- { x, y, tx, ty }: where the army gathers for that target
@@ -363,7 +378,7 @@ end
 
 function PlanResearch(player)
 	local techs = player:GetTechs()
-	return PickByPriority(GameInfo.Technologies, IsRider() and RIDER_TECH_PRIORITY or TECH_PRIORITY,
+	return PickByPriority(GameInfo.Technologies, IsGrowing() and GROW_TECHS or IsRider() and RIDER_TECH_PRIORITY or TECH_PRIORITY,
 		function(r) return not techs:HasTech(r.Index) and techs:CanResearch(r.Index) end,
 		function(r) return techs:GetResearchCost(r.Index) end)
 end
@@ -429,6 +444,10 @@ function PolicyPriority()
 	local income = Income(player) or player:GetTreasury():GetGoldBalance()   -- an empty treasury says the same
 	if CountArmy(player) >= 5 and (active or income < LOW_INCOME) then first[1] = "POLICY_CONSCRIPTION" end
 	for _, name in ipairs(first) do list[#list + 1] = name end
+	if IsGrowing() then
+		if CountCities(player) < GROW_CITIES then list[#list + 1] = "POLICY_COLONIZATION" end
+		list[#list + 1] = "POLICY_NATURAL_PHILOSOPHY"
+	end
 	for _, name in ipairs(POLICY_PRIORITY) do
 		if name == "POLICY_AGOGE" and IsRider() then name = "POLICY_MANEUVER" end
 		if name ~= first[1] then list[#list + 1] = name end
@@ -816,10 +835,28 @@ function FindStep(goal)
 end
 
 -- What the army is after: the enemy capital, or an easier city first (see FindStep).
+function IsGrowing() return m_growth == true end
+
+function UpdateGrowth(goal)
+	local near = goal and goal.capital and goal.sure and goal.distance <= RUSH_DISTANCE
+	local was, why = m_growth, nil
+	if m_growth == nil then
+		if Turn() >= GROW_TURN and not near and not m_assault then m_growth, why = true, "far" end
+	elseif m_growth then
+		local player = Players[Me()]
+		local crossbows = GameInfo.Technologies["TECH_MACHINERY"]
+		if near and Turn() < RUSH_KNOWN_BY then m_growth, why = false, "near"
+		elseif Turn() >= GROW_UNTIL then m_growth, why = false, "time"
+		elseif crossbows and player:GetTechs():HasTech(crossbows.Index) and CountArmy(player) >= GROW_FORCE then m_growth, why = false, "strong" end
+	end
+	if m_growth ~= was then Log("growth", { on = m_growth, why = why, distance = goal and goal.distance, capital = goal and goal.capital }) end
+end
+
 function FindTarget()
 	if m_foundAt ~= m_clock then       -- asked for every unit: work it out once per tick
 		local goal = FindCapital()
-		m_foundAt, m_found = m_clock, { goal = goal, target = FindStep(goal) or goal }
+		UpdateGrowth(goal)
+		m_foundAt, m_found = m_clock, { goal = goal, target = not IsGrowing() and (FindStep(goal) or goal) or nil }
 	end
 	return m_found.target
 end
@@ -834,7 +871,7 @@ end
 function Explores(unit)
 	local goal = FindGoal()
 	if goal and goal.capital and goal.sure then return false end
-	local n, limit = 0, FindTarget() and KEEP_EXPLORING or EXPLORERS
+	local n, limit = 0, (FindTarget() or IsGrowing()) and KEEP_EXPLORING or EXPLORERS
 	for _, u in Players[Me()]:GetUnits():Members() do
 		if (GameInfo.Units[u:GetUnitType()].Combat or 0) >= MIN_FIGHTER and u:GetDamage() < TIRED then
 			if u:GetID() == unit:GetID() then return true end
@@ -896,6 +933,7 @@ function WantsSettler(player, limit)
 		if army < (outlook and outlook.needed or ASSAULT_UNITS) + KEEP_EXPLORING then return false end
 	end
 	local n = CountCities(player)
+	local cities = n
 	for _, unit in player:GetUnits():Members() do
 		local info = UnitInfo(unit)
 		if info and info.FoundCity then n = n + 1 end
@@ -904,6 +942,18 @@ function WantsSettler(player, limit)
 	for _, city in player:GetCities():Members() do
 		if settler and city:GetBuildQueue():GetCurrentProductionTypeHash() == settler.Hash then n = n + 1 end
 	end
+	local home = HomePlot()
+	local site, worth
+	if home then           -- asked for every city and purchase: work it out once per turn and city
+		local key = Turn() .. ":" .. cities
+		if m_sites.key ~= key then
+			m_sites.key = key
+			m_sites.home = { FindCitySite(home) }
+		end
+		site, worth = m_sites.home[1], m_sites.home[2]
+	end
+	if home and not (site and worth >= SITE_LEAST) then return false end      -- nowhere worth going
+	if IsGrowing() then return n < (limit or GROW_CITIES) and n - cities < 2 end
 	if limit then return n < limit end
 	return n < ((IsFar(FindGoal()) or Turn() >= RUSH_UNTIL_TURN) and LATE_CITIES or RUSH_CITIES)
 end
@@ -1134,7 +1184,7 @@ function PlanOpening(player, can)
 	if Turn() >= BUILDER_TURN or CountArmy(player) < OPENING_ARMY or m_assault
 		or (target and (target.minor or target.distance <= OPENING_DISTANCE or AtWarWith(target.player))) then return nil end
 	local settler, builder, home = GameInfo.Units["UNIT_SETTLER"], GameInfo.Units["UNIT_BUILDER"], HomePlot()
-	if can(settler) and WantsSettler(player, OPENING_CITIES) and home and FindCitySite(home) then return settler end
+	if can(settler) and WantsSettler(player, OPENING_CITIES) then return settler end
 	if m_openers == 0 and can(builder) and WantsBuilder(player) then return builder end
 end
 
@@ -1144,8 +1194,122 @@ function AttackIsOn(player)
 		and (player:GetTreasury():GetGoldBalance() >= WAR_GOLD or (Income(player) or 0) > 0) or false
 end
 
-function PlanProduction(player, queue)
+-- The civ's own version of a district or building, or the common one.
+function Variants(rows, replaces, unique, common, name)
+	local list = { rows and rows[name] }
+	for row in (replaces or function() return function() end end)() do
+		if row[common] == name and rows[row[unique]] then table.insert(list, 1, rows[row[unique]]) end
+	end
+	return list
+end
+
+-- Where to put a district: the best neighbours for its yield, not on what the citizens live on.
+function DistrictPlot(city, row)
+	return Try("district_plot", function()
+		local results = CityManager.GetOperationTargets(city, CityOperationTypes.BUILD, { [CityOperationTypes.PARAM_DISTRICT_TYPE] = row.Hash })
+		local best, bestScore
+		for _, index in pairs(results and results[CityOperationResults.PLOTS] or {}) do
+			local plot = Map.GetPlotByIndex(index)
+			local score = 0
+			for _, name in ipairs({ "YIELD_SCIENCE", "YIELD_GOLD" }) do
+				score = score + 3 * (Try("adjacency", function() return plot:GetAdjacencyYield(Me(), city:GetID(), row.Index, GameInfo.Yields[name].Index) end) or 0)
+			end
+			score = score - plot:GetYield(GameInfo.Yields["YIELD_FOOD"].Index) - plot:GetYield(GameInfo.Yields["YIELD_PRODUCTION"].Index)
+				- (plot:GetResourceType() ~= -1 and 3 or 0) - (plot:GetImprovementType() ~= -1 and 2 or 0)
+			if not best or score > bestScore then best, bestScore = plot, score end
+		end
+		return best
+	end)
+end
+
+function HasDistrict(city, name)
+	for _, row in ipairs(Variants(GameInfo.Districts, GameInfo.DistrictReplaces, "CivUniqueDistrictType", "ReplacesDistrictType", name)) do
+		if city:GetDistricts():HasDistrict(row.Index) or city:GetBuildQueue():GetCurrentProductionTypeHash() == row.Hash then return true end
+	end
+	return false
+end
+
+-- Districts and buildings that were pillaged or wrecked by a disaster.
+function PlanCityRepair(city, can)
+	for row in GameInfo.Districts() do
+		if city:GetDistricts():HasDistrict(row.Index) and city:GetDistricts():IsPillaged(row.Index) and can(row) then return row, "district" end
+	end
+	for row in GameInfo.Buildings() do
+		-- Only a wrecked building can be produced again.
+		if city:GetBuildings():HasBuilding(row.Index) and can(row) then return row, "building" end
+	end
+end
+
+-- Growing: cities, a campus with its library in each, one encampment with barracks for a Great General, then soldiers.
+function PlanGrowth(player, queue, city)
 	local function can(row) return row and queue:CanProduce(row.Hash, false, true) end
+	local army, cities = CountArmy(player), CountCities(player)
+	local function soldier()
+		local ranged = 0
+		for _, unit in player:GetUnits():Members() do if IsArmy(unit) and IsRanged(unit) then ranged = ranged + 1 end end
+		return 2 * ranged < army and BestRanged(can) or BestMilitary(can)
+	end
+	local function building(name)
+		for _, row in ipairs(Variants(GameInfo.Buildings, GameInfo.BuildingReplaces, "CivUniqueBuildingType", "ReplacesBuildingType", name)) do
+			if can(row) then return row end
+		end
+	end
+	local function district(name)
+		if not CityManager.GetOperationTargets or Try("has_district", function() return HasDistrict(city, name) end) ~= false then return nil end
+		for _, row in ipairs(Variants(GameInfo.Districts, GameInfo.DistrictReplaces, "CivUniqueDistrictType", "ReplacesDistrictType", name)) do
+			local plot = can(row) and DistrictPlot(city, row)
+			if plot then return row, "district", plot end
+		end
+	end
+	local best = InDanger(city:GetX(), city:GetY()) and soldier()
+	if best then return best, "unit" end
+	local mend, kind = Try("city_repair", function()
+		local row, what = PlanCityRepair(city, can)
+		return row and { row, what }
+	end), nil
+	if mend then return mend[1], mend[2] end
+	best = army < GROW_ARMY and soldier()
+	if best then return best, "unit" end
+	local settler, builder, trader = GameInfo.Units["UNIT_SETTLER"], GameInfo.Units["UNIT_BUILDER"], GameInfo.Units["UNIT_TRADER"]
+	if can(settler) and WantsSettler(player) then return settler, "unit" end
+	if can(builder) and WantsBuilder(player) then return builder, "unit" end
+	best = building("BUILDING_MONUMENT")
+	if best then return best, "building" end
+	local plot
+	best, kind, plot = district("DISTRICT_CAMPUS")
+	if best then return best, kind, plot end
+	best = building("BUILDING_LIBRARY")
+	if best then return best, "building" end
+	if can(trader) and WantsTrader(player) then return trader, "unit" end
+	best = army < GROW_ARMY + cities and soldier()
+	if best then return best, "unit" end
+	local camps = 0
+	for _, other in player:GetCities():Members() do
+		if Try("has_district", function() return HasDistrict(other, "DISTRICT_ENCAMPMENT") end) then camps = camps + 1 end
+	end
+	if camps < (cities >= 5 and 2 or 1) then
+		best, kind, plot = district("DISTRICT_ENCAMPMENT")
+		if best then return best, kind, plot end
+	end
+	for _, name in ipairs({ "BUILDING_BARRACKS", "BUILDING_STABLE", "BUILDING_UNIVERSITY", "BUILDING_MARKET", "BUILDING_GRANARY" }) do
+		best = building(name)
+		if best then return best, "building" end
+	end
+	best, kind, plot = district("DISTRICT_COMMERCIAL_HUB")
+	if best then return best, kind, plot end
+	best = soldier()
+	if best then return best, "unit" end
+end
+
+function PlanProduction(player, queue, city)
+	local function can(row) return row and queue:CanProduce(row.Hash, false, true) end
+	if city and IsGrowing() then
+		local plan = Try("plan_growth", function()
+			local row, kind, plot = PlanGrowth(player, queue, city)
+			return row and { row, kind, plot }
+		end)
+		if plan then return plan[1], plan[2], plan[3] end
+	end
 
 	-- While the attack is on, soldiers only. Greece v24 built monuments, a settler, builders and a ram from turn 43
 	-- to 53, and the enemy capital held out with 53 of its 200 health left.
@@ -1201,7 +1365,7 @@ function DoProduction(player)
 		if current ~= 0 then
 			Landed(key, current, "production")
 		else
-			local row, kind = PlanProduction(player, queue)
+			local row, kind, plot = PlanProduction(player, queue, city)
 			local may, ask = MayAsk(key)
 			if may and not row then
 				m_problem = "생산: 가능한 항목을 찾지 못함"
@@ -1212,15 +1376,18 @@ function DoProduction(player)
 				if row.UnitType == "UNIT_BUILDER" then m_openers = m_openers + 1 end
 				local p = {}
 				if kind == "unit" then p[CityOperationTypes.PARAM_UNIT_TYPE] = row.Hash
+				elseif kind == "district" then
+					p[CityOperationTypes.PARAM_DISTRICT_TYPE] = row.Hash
+					if plot then p[CityOperationTypes.PARAM_X], p[CityOperationTypes.PARAM_Y] = plot:GetX(), plot:GetY() end
 				else p[CityOperationTypes.PARAM_BUILDING_TYPE] = row.Hash end
 				-- Alternate between the two request forms until one is accepted.
 				if ask.n % 2 == 1 then
 					p[CityOperationTypes.PARAM_INSERT_MODE] = CityOperationTypes.VALUE_EXCLUSIVE
 				end
-				local item = row.UnitType or row.BuildingType
+				local item = row.UnitType or row.BuildingType or row.DistrictType
 				if ask.n == MAX_ATTEMPTS then m_problem = "생산 명령이 적용되지 않음: " .. item end
 				CityManager.RequestOperation(city, CityOperationTypes.BUILD, p)
-				Log("production", { city = city:GetID(), item = item, try = ask.n })
+				Log("production", { city = city:GetID(), item = item, try = ask.n, at = plot and plot:GetX() .. "," .. plot:GetY() })
 				return true
 			end
 		end
@@ -1262,28 +1429,80 @@ function StaysLoyal(x, y)
 	return own == nil or foreign > LOYALTY_RANGE or own < foreign
 end
 
+-- What a city there could live on: the best few plots within two steps, water, and the ground it stands on. The old rule
+-- knew only distance and fresh water, and put cities into the tundra at the edge of the map (Poland v32: rows 0 and 4).
+function SiteWorth(plot)
+	local index = plot:GetIndex()
+	local known = m_sites.value[index]
+	if known then return known end
+	if not plot.GetYield then return 100 end
+	local vis, list = PlayersVisibility[Me()], {}
+	local x, y = plot:GetX(), plot:GetY()
+	local function yield(p, name) local row = GameInfo.Yields[name]; return row and p:GetYield(row.Index) or 0 end
+	for dx = -2, 2 do
+		for dy = -2, 2 do
+			local near = Map.GetPlot(x + dx, y + dy)
+			local d = near and Map.GetPlotDistance(x, y, near:GetX(), near:GetY())
+			if d and d > 0 and d <= 2 then
+				local v = 1.5                     -- not seen yet
+				if vis:IsRevealed(near:GetX(), near:GetY()) then
+					v = near:IsImpassable() and 0.5 or yield(near, "YIELD_FOOD") + yield(near, "YIELD_PRODUCTION") + 0.4 * yield(near, "YIELD_GOLD")
+						+ 0.5 * (yield(near, "YIELD_SCIENCE") + yield(near, "YIELD_CULTURE") + yield(near, "YIELD_FAITH"))
+					local r = near:GetResourceType() ~= -1 and GameInfo.Resources[near:GetResourceType()]
+					if r and Try("resource_visible", function() return Players[Me()]:GetResources():IsResourceVisible(r.Hash) end) then
+						v = v + (r.ResourceClassType == "RESOURCECLASS_LUXURY" and 3 or r.ResourceClassType == "RESOURCECLASS_STRATEGIC" and 2 or 1)
+					end
+				end
+				list[#list + 1] = d == 1 and v or 0.7 * v
+			end
+		end
+	end
+	table.sort(list, function(a, b) return a > b end)
+	local worth = 0
+	for i, v in ipairs(list) do worth = worth + (i <= SITE_PLOTS and v or 0.2 * v) end
+	worth = worth + (plot:IsFreshWater() and 6 or Try("coastal", function() return plot:IsCoastalLand() end) and 2 or 0)
+	if yield(plot, "YIELD_FOOD") + yield(plot, "YIELD_PRODUCTION") < 2 then worth = worth - 4 end   -- tundra, snow, desert
+	m_sites.value[index] = worth
+	return worth
+end
+
+-- The best place for a city (its own plot counts too) and what it is worth.
 function FindCitySite(unit)
 	local ux, uy = unit:GetX(), unit:GetY()
 	local vis, cities = PlayersVisibility[Me()], KnownCityPlots()
-	local best, bestScore
+	local id = unit.GetUnitType and unit:GetID()
+	for _, other in Players[Me()]:GetUnits():Members() do      -- where another settler is going
+		local spot = other:GetID() ~= id and UnitInfo(other).FoundCity and m_sites.claim[other:GetID()]
+		if spot then cities[#cities + 1] = spot end
+	end
+	local field = Field(ux, uy)
+	local best, bestScore, bestWorth
 	for i = 0, Map.GetPlotCount() - 1 do
 		local plot = Map.GetPlotByIndex(i)
 		local x, y = plot:GetX(), plot:GetY()
 		local d = Map.GetPlotDistance(ux, uy, x, y)
-		if d > 0 and d <= SETTLE_SEARCH_RADIUS and not m_badPlots[x .. "," .. y] and vis:IsRevealed(x, y)
-			and not plot:IsWater() and not plot:IsImpassable()
+		if d <= SETTLE_SEARCH_RADIUS and (d > 0 or id) and not m_badPlots[x .. "," .. y] and vis:IsRevealed(x, y)
+			and not plot:IsWater() and not plot:IsImpassable() and (d == 0 or field[i])
 			and (plot:GetOwner() == -1 or plot:GetOwner() == Me()) then
 			local free = true
 			for _, c in ipairs(cities) do
 				if Map.GetPlotDistance(c[1], c[2], x, y) < MIN_CITY_DISTANCE then free = false; break end
 			end
-			if free and StaysLoyal(x, y) then
-				local score = (plot:IsFreshWater() and 3 or 0) - d
-				if not best or score > bestScore then best, bestScore = plot, score end
+			if free and StaysLoyal(x, y) and not InDanger(x, y) then
+				local worth = SiteWorth(plot)
+				local score = worth - math.max(d, math.min(field[i] or d, 3 * d) / 2)
+				if not best or score > bestScore then best, bestScore, bestWorth = plot, score, worth end
 			end
 		end
 	end
-	return best
+	if id and best then
+		local was = m_sites.claim[id]
+		if not was or was[1] ~= best:GetX() or was[2] ~= best:GetY() then
+			Log("site", { id = id, at = best:GetX() .. "," .. best:GetY(), worth = bestWorth, distance = Map.GetPlotDistance(ux, uy, best:GetX(), best:GetY()) })
+		end
+		m_sites.claim[id] = { best:GetX(), best:GetY() }
+	end
+	return best, bestWorth
 end
 
 function CanOrder(unit, op, params)
@@ -2552,7 +2771,7 @@ end
 -- Worth of improving a plot of ours, nil if there is nothing to build.
 function PlotValue(plot)
 	local x, y = plot:GetX(), plot:GetY()
-	if plot:GetOwner() ~= Me() or plot:IsWater() or plot:IsImpassable() or plot:GetImprovementType() ~= -1
+	if plot:GetOwner() ~= Me() or plot:IsWater() or plot:IsImpassable() or (plot:GetImprovementType() ~= -1 and not plot:IsImprovementPillaged())
 		or plot:GetDistrictType() ~= -1 or (m_noBuild[x .. "," .. y] or 0) > Turn() then return nil end
 	local near = false
 	for _, city in Players[Me()]:GetCities():Members() do
@@ -2560,6 +2779,7 @@ function PlotValue(plot)
 		if Map.GetPlotDistance(city:GetX(), city:GetY(), x, y) <= 3 then near = true end
 	end
 	if not near then return nil end
+	if plot:GetImprovementType() ~= -1 then return PLOT_VALUE.repair end      -- pillaged or wrecked: mending costs no charge
 	local resource = plot:GetResourceType() ~= -1 and GameInfo.Resources[plot:GetResourceType()]
 	-- Only what the player can see: iron is hidden until it is researched.
 	if resource and Try("resource_visible", function() return Players[Me()]:GetResources():IsResourceVisible(resource.Hash) end) then
@@ -2572,6 +2792,15 @@ function PlanBuild(unit)
 	local x, y = unit:GetX(), unit:GetY()
 	local here = Map.GetPlot(x, y)
 	local p = { [UnitOperationTypes.PARAM_X] = x, [UnitOperationTypes.PARAM_Y] = y }
+	if PlotValue(here) and here:GetImprovementType() ~= -1 then
+		local op, try = Operation("UNITOPERATION_REPAIR"), "repair" .. unit:GetID() .. ":" .. x .. "," .. y .. ":" .. Turn()
+		if op and m_lastBuild ~= try and CanOrder(unit, op) then
+			m_lastBuild = try
+			return { name = "repair", op = op }
+		end
+		if IsFresh(unit) then m_noBuild[x .. "," .. y] = Turn() + NO_BUILD_TURNS end
+		return nil
+	end
 	if PlotValue(here) then
 		local can, results = UnitManager.CanStartOperation(unit, UnitOperationTypes.BUILD_IMPROVEMENT, nil, p, true)
 		local list = can and results and results[UnitOperationResults.IMPROVEMENTS]
@@ -2715,10 +2944,13 @@ function PlanUnit(unit, tries)
 	local info = UnitInfo(unit)
 	if tries < MAX_ORDERS_PER_UNIT - 1 then
 		if info.FoundCity then
-			if CanOrder(unit, UnitOperationTypes.FOUND_CITY) and StaysLoyal(unit:GetX(), unit:GetY()) then
+			-- Only the first city stands where the settler does; the others used to be founded on the first plot allowed.
+			local site = CountCities(Players[Me()]) > 0 and FindCitySite(unit) or nil
+			local here = not site or site:GetX() == unit:GetX() and site:GetY() == unit:GetY()
+			if here and CanOrder(unit, UnitOperationTypes.FOUND_CITY) and StaysLoyal(unit:GetX(), unit:GetY()) then
 				return { name = "found_city", op = UnitOperationTypes.FOUND_CITY }
 			end
-			local site = FindCitySite(unit)
+			if here then site = nil end
 			local home = HomePlot()
 			local plan
 			if site then plan = PlanMove(unit, "move", site:GetX(), site:GetY())
@@ -2729,6 +2961,9 @@ function PlanUnit(unit, tries)
 			if plan then return plan end
 		elseif info.MakeTradeRoute then
 			local plan = Try("plan_trade", function() return PlanTrade(unit, tries) end)
+			if plan then return plan end
+		elseif IsGreat(unit) then
+			local plan = Try("plan_great", function() return PlanGreat(unit) end)
 			if plan then return plan end
 		elseif IsRam(unit) then
 			local plan = Try("plan_ram", function() return PlanRam(unit) end)
@@ -2759,7 +2994,8 @@ function GiveOrder(unit, plan)
 			target = plan.x .. "," .. plan.y,
 			attack = plan.name == "attack", moves = unit:GetMovesRemaining() }
 	end
-	if plan.params then UnitManager.RequestOperation(unit, plan.op, plan.params)
+	if plan.command then UnitManager.RequestCommand(unit, plan.command)
+	elseif plan.params then UnitManager.RequestOperation(unit, plan.op, plan.params)
 	else UnitManager.RequestOperation(unit, plan.op) end
 end
 
@@ -2845,6 +3081,41 @@ function BlockingName()
 end
 
 -- The names an object of the game offers, for the log: what is missing can be put right without guessing.
+function IsGreat(unit) return (UnitInfo(unit).UnitType or ""):find("^UNIT_GREAT_") ~= nil end
+
+-- Everybody who can be had for points, at once. Generals and admirals too: +5 strength for those around them.
+function DoRecruit(player)
+	if m_asked.recruit then return false end          -- once per turn
+	m_asked.recruit = { n = 1, at = m_clock, done = true }
+	local people = Game.GetGreatPeople()
+	LogApi("GreatPeople", people)
+	for _, entry in ipairs(people:GetTimeline()) do
+		if entry.Individual and people:CanRecruitPerson(Me(), entry.Individual) then
+			local row = GameInfo.GreatPersonIndividuals[entry.Individual]
+			local p = { [PlayerOperations.PARAM_GREAT_PERSON_INDIVIDUAL_TYPE] = entry.Individual }
+			UI.RequestPlayerOperation(Me(), PlayerOperations.RECRUIT_GREAT_PERSON, p)
+			Log("recruit", { who = row and row.GreatPersonIndividualType or entry.Individual, class = row and row.GreatPersonClassType })
+			return true
+		end
+	end
+	return false
+end
+
+function PlanGreat(unit)
+	if UnitInfo(unit).UnitType == "UNIT_GREAT_GENERAL" then return PlanRam(unit) end      -- goes along with the army
+	local row = GameInfo.UnitCommands["UNITCOMMAND_ACTIVATE_GREAT_PERSON"]
+	if row and UnitManager.CanStartCommand(unit, row.Hash, false, true) then return { name = "great", command = row.Hash } end
+	local person = unit:GetGreatPerson()
+	LogApi("GreatPerson", person)
+	local best, bestDistance
+	for _, index in pairs(person and person:GetActivationHighlightPlots() or {}) do
+		local plot = Map.GetPlotByIndex(index)
+		local d = plot and Distance(unit, { x = plot:GetX(), y = plot:GetY() })
+		if d and d > 0 and (not best or d < bestDistance) then best, bestDistance = plot, d end
+	end
+	return best and PlanStep(unit, "great_move", best:GetX(), best:GetY()) or nil
+end
+
 function LogApi(name, object, pattern)
 	if m_apiLogged[name] then return end
 	m_apiLogged[name] = true
@@ -2869,7 +3140,9 @@ function LogApis()
 		Operations = function() return UnitOperationTypes, "TRADE" end, Trade = function() return player:GetTrade() end,
 		Influence = function() return player:GetInfluence() end, Eras = function() return Game.GetEras() end,
 		Culture = function() return player:GetCulture(), "Gover" end, Destroy = function() return CityDestroyDirectives end,
-		Diplomacy = function() return DiplomacyManager end, WorldCongress = function() return Game.GetWorldCongress() end }) do
+		Diplomacy = function() return DiplomacyManager end, Recruit = function() return PlayerOperations, "GREAT" end,
+		CityOperations = function() return CityOperationTypes end, Commands = function() return UnitCommandTypes, "GREAT" end,
+		Plot = function() return Map.GetPlotByIndex(0) end, WorldCongress = function() return Game.GetWorldCongress() end }) do
 		local ok, object, pattern = pcall(get)
 		if ok then LogApi(name, object, pattern) end
 	end
@@ -3068,7 +3341,7 @@ function Advice(player)
 		for _, city in player:GetCities():Members() do
 			local queue = city:GetBuildQueue()
 			if queue:GetCurrentProductionTypeHash() == 0 then
-				local row = PlanProduction(player, queue)
+				local row = PlanProduction(player, queue, city)
 				if row then add(Locale.Lookup(city:GetName()), Name(row)) end
 			end
 		end
@@ -3162,6 +3435,7 @@ function Tick()
 	if Try("upgrade", function() return DoUpgrades(player) end) then return end
 	if Try("purchase", function() return DoPurchase(player) end) then return end
 	if Try("production", function() return DoProduction(player) end) then return end
+	if Try("recruit", function() return DoRecruit(player) end) then return end
 	if Try("promotions", function() return DoPromotions(player) end) then return end
 	Try("phase", function() UpdatePhase(player) end)
 	m_foundAt = nil
@@ -3191,7 +3465,7 @@ function LogState()
 	local units = 0
 	for _ in player:GetUnits():Members() do units = units + 1 end
 	Log("turn", {
-		cities = CountCities(player), units = units,
+		cities = CountCities(player), units = units, growing = IsGrowing(), army = CountArmy(player),
 		science = player:GetTechs():GetScienceYield(),
 		culture = player:GetCulture():GetCultureYield(),
 		gold = player:GetTreasury():GetGoldBalance(), income = Income(player),
@@ -3254,6 +3528,7 @@ function OnTurnBegin()
 	m_endTurnAt, m_lastBlock = nil, nil
 	m_turnStart, m_moved, m_late = m_clock, false, false
 	m_unitOrders, m_asked, m_badPlots, m_attacked = {}, {}, {}, {}
+	m_sites.value, m_sites.key = {}, nil
 	m_fields, m_failedAttacks, m_foundAt, m_resting = {}, {}, nil, {}
 	m_pendingMove, m_problem, m_forced = nil, nil, nil
 	Try("state", LogState)

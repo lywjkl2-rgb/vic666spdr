@@ -27,7 +27,7 @@ GameInfo = {
 	Resources = rows({ { R = "RESOURCE_IRON", ResourceClassType = "RESOURCECLASS_STRATEGIC" } }, "R"),
 	CivilizationTraits = rows({ { CivilizationType = "CIVILIZATION_ROME", TraitType = "TRAIT_ROME" } }, "CivilizationType"),
 	LeaderTraits = rows({ { LeaderType = "LEADER_TRAJAN", TraitType = "TRAIT_TRAJAN" } }, "LeaderType"),
-	UnitOperations = rows({ { T = "UNITOPERATION_PILLAGE" }, { T = "UNITOPERATION_PLUNDER_TRADE_ROUTE" }, { T = "UNITOPERATION_SKIP_TURN" } }, "T"),
+	UnitOperations = rows({ { T = "UNITOPERATION_PILLAGE" }, { T = "UNITOPERATION_PLUNDER_TRADE_ROUTE" }, { T = "UNITOPERATION_SKIP_TURN" }, { T = "UNITOPERATION_REPAIR" } }, "T"),
 	Improvements = rows({ { T = "IMPROVEMENT_FARM", PlunderType = "PLUNDER_HEAL", PlunderAmount = 50 },
 		{ T = "IMPROVEMENT_MINE", PlunderType = "PLUNDER_SCIENCE", PlunderAmount = 25 } }, "T"),
 	Buildings = rows({ { BuildingType = "BUILDING_MONUMENT" } }, "BuildingType"),
@@ -37,13 +37,14 @@ GameInfo = {
 	GovernmentSlots = { [0] = { GovernmentSlotType = "SLOT_MILITARY" }, [1] = { GovernmentSlotType = "SLOT_ECONOMIC" } },
 	Governments = rows({ { GovernmentType = "GOVERNMENT_CHIEFDOM" }, { GovernmentType = "GOVERNMENT_OLIGARCHY" } }, "GovernmentType"),
 	Governors = rows({ { GovernorType = "GOVERNOR_THE_RESOURCE_MANAGER" } }, "GovernorType"),
+	GreatPersonIndividuals = rows({ { GreatPersonIndividualType = "GREAT_PERSON_INDIVIDUAL_SUN_TZU", GreatPersonClassType = "GREAT_PERSON_CLASS_GENERAL" } }, "GreatPersonIndividualType"),
 	Yields = { YIELD_GOLD = { Index = 2 } },
 	Beliefs = rows({ { BeliefType = "BELIEF_GOD_OF_THE_FORGE", BeliefClassType = "BELIEF_CLASS_PANTHEON" } }, "BeliefType"),
 	Difficulties = { [7] = { DifficultyType = "DIFFICULTY_DEITY" } },
 	GameSpeeds = { [1] = { GameSpeedType = "GAMESPEED_ONLINE" } },
 }
 Locale = { Lookup = function(s) return s end }
-PlayerOperations = { PARAM_TECH_TYPE = 1, PARAM_CIVIC_TYPE = 2, PARAM_INSERT_MODE = 3, VALUE_EXCLUSIVE = 4, PARAM_BELIEF_TYPE = 6, PARAM_GOVERNOR_TYPE = 7, APPOINT_GOVERNOR = "governor", ASSIGN_GOVERNOR = "assign", PARAM_PLAYER_ONE = 8, PARAM_PLAYER_TWO = 10, DIPLOMACY_DECLARE_WAR = "war", PARAM_CITY_DEST = 9, FOUND_PANTHEON = "pantheon", RESEARCH = "research", PROGRESS_CIVIC = "civic" }
+PlayerOperations = { RECRUIT_GREAT_PERSON = "recruit", PARAM_GREAT_PERSON_INDIVIDUAL_TYPE = 77, PARAM_TECH_TYPE = 1, PARAM_CIVIC_TYPE = 2, PARAM_INSERT_MODE = 3, VALUE_EXCLUSIVE = 4, PARAM_BELIEF_TYPE = 6, PARAM_GOVERNOR_TYPE = 7, APPOINT_GOVERNOR = "governor", ASSIGN_GOVERNOR = "assign", PARAM_PLAYER_ONE = 8, PARAM_PLAYER_TWO = 10, DIPLOMACY_DECLARE_WAR = "war", PARAM_CITY_DEST = 9, FOUND_PANTHEON = "pantheon", RESEARCH = "research", PROGRESS_CIVIC = "civic" }
 CityOperationTypes = { PARAM_UNIT_TYPE = 1, PARAM_BUILDING_TYPE = 2, PARAM_INSERT_MODE = 3, PARAM_MILITARY_FORMATION_TYPE = 5, VALUE_EXCLUSIVE = 4, BUILD = "build" }
 CityCommandTypes = { PARAM_UNIT_TYPE = 1, PARAM_MILITARY_FORMATION_TYPE = 2, PARAM_YIELD_TYPE = 3, PURCHASE = "buy", DESTROY = "destroy" }
 POPUPS_CLOSED = 0
@@ -196,8 +197,11 @@ PlayerConfigurations = { [0] = { GetCivilizationTypeName = function() return "CI
 		GetCivilizationTypeName = function() return W.free and "CIVILIZATION_FREE_CITIES" or "CIVILIZATION_NETHERLANDS" end } }
 GameConfiguration = { GetGameSpeedType = function() return 1 end }
 Options = { GetAppOption = function() return 0 end }
-Game = { GetReligion = function() return { IsInSomePantheon = function() return false end } end, GetLocalPlayer = function() return 0 end, GetCurrentGameTurn = function() return W.turn end }
+GREAT = {}   -- people on offer: { Individual = n, may = true }
+Game = { GetGreatPeople = function() return { GetTimeline = function() return GREAT end, CanRecruitPerson = function(_, _, n)
+	for _, g in ipairs(GREAT) do if g.Individual == n then return g.may end end end } end, GetReligion = function() return { IsInSomePantheon = function() return false end } end, GetLocalPlayer = function() return 0 end, GetCurrentGameTurn = function() return W.turn end }
 OWNED = {}   -- "x,y" -> owner; borders of player 1 are closed in peace
+PILLAGED = {}   -- "x,y" -> true: the improvement in FARMS is wrecked
 FEATURES = {}   -- "x,y" -> index in GameInfo.Features
 WALLS, FARMS = {}, {}   -- "x,y" -> true / improvement index
 Map = { GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlotByIndex = function(i)
@@ -206,7 +210,7 @@ Map = { GetPlotCount = function() return 400 end, GetPlotDistance = dist, GetPlo
 	return { GetX = function() return x end, GetY = function() return y end, IsWater = function() return false end,
 		GetIndex = function() return i end, GetMovementCost = function() return 1 end,
 		GetFeatureType = function() return FEATURES[key] or -1 end, GetDistrictType = function() return -1 end, GetResourceType = function() return IRON == key and 0 or -1 end, IsHills = function() return false end,
-		GetImprovementType = function() return FARMS[key] or -1 end, IsImprovementPillaged = function() return false end,
+		GetImprovementType = function() return FARMS[key] or -1 end, IsImprovementPillaged = function() return PILLAGED[key] or false end,
 		IsImpassable = function() return WALLS[key] or false end, GetOwner = function() return OWNED[key] or FARMS[key] and 1 or -1 end,
 		IsFreshWater = function() return false end } end }
 function Map.GetPlot(x, y) if x >= 0 and y >= 0 and x < 20 and y < 20 then return Map.GetPlotByIndex(y * 20 + x) end end
@@ -214,6 +218,7 @@ local DIRS = { [0] = { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { -1, -
 function Map.GetAdjacentPlot(x, y, dir) return Map.GetPlot(x + DIRS[dir][1], y + DIRS[dir][2]) end
 UI = {
 	RequestPlayerOperation = function(_, op, p) REQUESTS[#REQUESTS + 1] = op
+		if op == "recruit" then for _, g in ipairs(GREAT) do if g.Individual == p[77] then g.may = false end end return end
 		if op == "research" then W.tech = p[1] - 1001 elseif op == "war" then if p[10] == 2 then W.war2 = true else declare() end elseif op == "assign" then W.assigned = p[9]; if p[9] == 1 then W.idle, W.block = false, nil end elseif op == "governor" then if p[7] == 0 then W.titles = W.titles - 1 end elseif op == "pantheon" then W.pantheon = false else W.civic = p[2] - 1001 end end,
 	CanEndTurn = function() return true end,
 	RequestAction = function(a, p) REQUESTS[#REQUESTS + 1] = a
@@ -256,6 +261,7 @@ UnitManager = {
 		return true end,
 	RequestOperation = function(u, op, p) REQUESTS[#REQUESTS + 1] = op
 		if op == "improve" then FARMS[u.x .. "," .. u.y] = 1; u.ready, u.moves = false, 0 return end
+		if op == GameInfo.UnitOperations.UNITOPERATION_REPAIR.Hash then REQUESTS[#REQUESTS] = "repair"; PILLAGED[u.x .. "," .. u.y] = nil; u.ready, u.moves = false, 0 return end
 		if op == "found" then addCity(u.x, u.y); for i, v in ipairs(UNITS) do if v == u then table.remove(UNITS, i) break end end
 		elseif op == "move" and p.mod then
 			REQUESTS[#REQUESTS] = "attack"
