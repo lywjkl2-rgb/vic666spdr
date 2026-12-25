@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 39
+local VERSION = 40
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -55,6 +55,8 @@ GROW_PATIENCE = 2            -- PATIENCE after a growth phase: waiting on in fro
 SWAPS = true                 -- units trade places in a narrow road
 ENGINES_PASS = true          -- and engines go past everybody else while walls stand
 GROW_ENGINES = 5             -- of them after a growth phase: walls are high by then (simulator: no worse than 3, at times better)
+GROW_ARCHERS = 4             -- after a growth phase, archers at the rally point before the attack on a city without walls
+GROW_ARCHERS_WAIT = 6        -- but no longer than this many turns after there are enough soldiers
 GROW_MAX_ARMY = 18           -- no more soldiers than this: v38 had 28 in a road for ten, and lost 18 gold a turn
 INCOME_WANTED = 12           -- gold per turn; below it, cities with a library build a commercial hub before more soldiers
 HUBS = 2                     -- so many of them
@@ -959,7 +961,8 @@ function FirstCity(goal, outlook)
 	if not goal or not goal.city or goal.minor then return nil end
 	-- Not in the middle of an attack: our own crowd makes the way there longer. Poland v37 had the walls of one city down
 	-- to 35, looked at two others for three turns, and had to begin again.
-	if m_assault and AtWarWith(goal.player) then
+	-- And v39 changed its mind four times between two attacks on the same city, from turn 90 to 97.
+	if (m_assault or m_grew) and AtWarWith(goal.player) then
 		for _, city in Players[goal.player]:GetCities():Members() do
 			if m_target == city:GetX() .. "," .. city:GetY() then
 				local t = AsTarget(Players[goal.player], city:GetX(), city:GetY(), city)
@@ -2296,6 +2299,10 @@ function UpdatePhase(player)
 		-- but not until the walls are up.
 		local lack = outlook and outlook.defenders >= ARCHERS_FIRST and archers < ARCHERS_FIRST and Turn() < WALLS_BY_TURN and not stuck
 			and not target.minor
+		-- Poland v39 went with two crossbows near and three on the road. Warriors and chariots did 15 to 20 to the city and
+		-- died; a crossbow does as much for nothing. The walls went up ten turns later.
+		if m_grew and open and #waiting >= needed and archers < GROW_ARCHERS and not stuck and not target.minor
+			and Turn() - (m_still.since or Turn()) < GROW_ARCHERS_WAIT then lack = true end
 		assault = possible and (finish or #waiting >= needed and not lack)
 	end
 	if outlook then

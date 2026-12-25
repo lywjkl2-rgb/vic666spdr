@@ -2146,6 +2146,7 @@ def test_builds_one_government_plaza_and_the_throne(civ):
 def test_keeps_the_city_under_attack_as_its_target(civ):
     marching(civ)
     civ.execute("""
+        GROW_ARCHERS = 0
         AtWarWith = function() return true end
         UpdatePhase(Players[0])
         CityOutlook = function() return { walls = 0, defence = 5, needed = 1, defenders = 0 } end
@@ -2177,7 +2178,7 @@ def test_engines_go_past_idle_soldiers_while_walls_stand(civ, walls, swaps):
         CityOutlook = function() return {{ walls = {walls}, defence = 1, needed = 1, defenders = 0 }} end
         IsSiege = function(u) return u:GetID() == 60 end
         CanBreach, Firepower = function() return true end, function() return 99 end
-        ASSAULT_UNITS, GROW_PATIENCE = 1, 0; Queued = function() return true end
+        ASSAULT_UNITS, GROW_PATIENCE, GROW_ARCHERS = 1, 0, 0; Queued = function() return true end
         FindRally = function() return {{ x = 5, y = 7 }} end
         UpdatePhase(Players[0])
     """)
@@ -2216,3 +2217,48 @@ def test_five_engines_after_a_growth_phase(civ):
     assert civ.eval("WantsSiege(P, O)")
     civ.execute("N = 5")
     assert not civ.eval("WantsSiege(P, O)")
+
+
+def test_waits_for_archers_before_the_war(civ):
+    # Poland v39 went with two crossbows; warriors and chariots died in front of the city.
+    marching(civ)
+    civ.execute("""
+        CityOutlook = function() return { walls = 0, defence = 5, needed = 1, defenders = 0 } end
+        for i = 1, 9 do AddUnit(80 + i, "UNIT_WARRIOR", 10 + i % 3, 9 + i % 2) end
+        StoodStill = function() return 0 end
+        Queued = function() return true end
+        function Next() W.turn = W.turn + 1; Fire('LocalPlayerTurnBegin'); UpdatePhase(Players[0]) end
+        Next(); Next()
+    """)
+    phases = lambda: [e["assault"] for e in events(civ) if e["ev"] == "phase"]
+    assert phases() == []
+    civ.execute("for i = 1, GROW_ARCHERS_WAIT do Next() end")
+    assert phases() == [True]
+
+
+def test_goes_at_once_with_enough_archers(civ):
+    marching(civ)
+    civ.execute("""
+        CityOutlook = function() return { walls = 0, defence = 5, needed = 1, defenders = 0 } end
+        for i = 1, 9 do AddUnit(80 + i, "UNIT_ARCHER", 10 + i % 3, 9 + i % 2) end
+        StoodStill = function() return 0 end
+        Queued = function() return true end
+        FindRally = function() return { x = 11, y = 10 } end
+        W.turn = W.turn + 1; Fire('LocalPlayerTurnBegin'); UpdatePhase(Players[0])
+    """)
+    assert [e["assault"] for e in events(civ) if e["ev"] == "phase"] == [True]
+
+
+def test_keeps_the_target_between_two_attacks(civ):
+    marching(civ)
+    civ.execute("""
+        AtWarWith = function() return true end
+        CityOutlook = function() return { walls = 50, defence = 90, needed = 18, defenders = 4 } end
+        UpdatePhase(Players[0])
+        BEFORE = FindTarget()
+        FIRST_CITY_GAIN = 99
+        Fire('LocalPlayerTurnBegin')
+        AFTER = FindTarget()
+    """)
+    assert [e["assault"] for e in events(civ) if e["ev"] == "phase" and e["assault"]] == []
+    assert (civ.eval("BEFORE.x"), civ.eval("AFTER.x")) == (12, 12)
