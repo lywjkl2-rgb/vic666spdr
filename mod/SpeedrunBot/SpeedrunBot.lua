@@ -4,7 +4,7 @@
 -- It only reads what the player can see.
 -- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
 
-local VERSION = 24
+local VERSION = 25
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -14,6 +14,8 @@ local RUSH_CITIES = 1
 -- army, unless the enemy is close enough to be overrun first.
 local OPENING_ARMY = 2             -- soldiers to have before that
 local OPENING_CITIES = 2
+local WAR_RESERVE = 10             -- soldiers beyond the number needed that are still trained while the attack is on
+local WAR_GOLD = 4                 -- not with less gold than this: more soldiers could not be paid
 local OPENING_DISTANCE = 7
 local RUSH_UNTIL_TURN = 60         -- no win by then: expand to LATE_CITIES as well
 local LATE_CITIES = 3
@@ -883,7 +885,8 @@ end
 function WantsRam(player)
 	local target = FindTarget()
 	if CountRams(player) > 0 or not ExpectsWalls(target) then return false end
-	if CityOutlook(target).walls <= 0 and CountArmy(player) < RAM_PARTY then return false end   -- soldiers first
+	-- Only against walls that stand: in five games of Greece the ram waited for walls that never came, for a soldier and a half each.
+	if CityOutlook(target).walls <= 0 then return false end
 	local ram = GameInfo.Units["UNIT_BATTERING_RAM"]
 	for _, city in player:GetCities():Members() do
 		if ram and city:GetBuildQueue():GetCurrentProductionTypeHash() == ram.Hash then return false end
@@ -931,6 +934,7 @@ function PlanPurchase(player)
 	local full = CountArmy(player) >= math.max(MAX_ARMY, outlook and outlook.needed + WAVE_UNITS or 0)
 	local builder = not settle and not ram and not m_clearing
 		and (not m_assault or CountArmy(player) >= (outlook and outlook.needed or 0) + WAVE_UNITS)
+		and not AttackIsOn(player)
 		and (Turn() >= BUILDER_TURN or CountArmy(player) >= (outlook and outlook.needed + WAVE_UNITS or MAX_ARMY))
 		and WantsBuilder(player) and GameInfo.Units["UNIT_BUILDER"]
 	if not settle and not ram and not archer and not builder and full then return nil end
@@ -1010,11 +1014,19 @@ function PlanOpening(player, can)
 	if m_openers == 0 and can(builder) and WantsBuilder(player) then return builder end
 end
 
+function AttackIsOn(player)
+	local target = m_assault and FindTarget()
+	return target and AtWarWith(target.player) and player:GetTreasury():GetGoldBalance() >= WAR_GOLD or false
+end
+
 function PlanProduction(player, queue)
 	local function can(row) return row and queue:CanProduce(row.Hash, false, true) end
 
+	-- While the attack is on, soldiers only. Greece v24 built monuments, a settler, builders and a ram from turn 43
+	-- to 53, and the enemy capital held out with 53 of its 200 health left.
+	local war = AttackIsOn(player)
 	local settler = GameInfo.Units["UNIT_SETTLER"]
-	if WantsSettler(player) and can(settler) then return settler, "unit" end
+	if not war and WantsSettler(player) and can(settler) then return settler, "unit" end
 
 	local scout = GameInfo.Units["UNIT_SCOUT"]
 	if not FindGoal() and not m_scouted and Turn() >= SCOUT_TURN and Turn() < SCOUT_UNTIL and can(scout) then
@@ -1032,10 +1044,10 @@ function PlanProduction(player, queue)
 	local target = FindTarget()
 	local outlook = target and CityOutlook(target)
 	-- Only so many fit around a city; more would block the way for the wounded.
-	local idle = CountArmy(player) >= (target and math.max(MAX_ARMY, (outlook and outlook.needed or 0) + 2 * WAVE_UNITS) or EXPLORERS)
-	if best and (idle or Turn() >= RUSH_UNTIL_TURN) and can(monument) then return monument, "building" end
+	local idle = CountArmy(player) >= (target and math.max(MAX_ARMY, (outlook and outlook.needed or 0) + (war and WAR_RESERVE or 2 * WAVE_UNITS)) or EXPLORERS)
+	if best and (idle or not war and Turn() >= RUSH_UNTIL_TURN) and can(monument) then return monument, "building" end
 	local builder = GameInfo.Units["UNIT_BUILDER"]
-	if (idle or Turn() >= BUILDER_TURN) and not m_clearing and WantsBuilder(player) and can(builder) then return builder, "unit" end
+	if (idle or not war and Turn() >= BUILDER_TURN) and not m_clearing and WantsBuilder(player) and can(builder) then return builder, "unit" end
 	if idle and target and WantsSettler(player, MAX_CITIES) and can(settler) then return settler, "unit" end
 	local trader = GameInfo.Units["UNIT_TRADER"]
 	if not m_clearing and CountArmy(player) >= OPENING_ARMY and can(trader) and WantsTrader(player) then return trader, "unit" end

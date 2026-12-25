@@ -482,8 +482,8 @@ def test_ram_walks_alone_where_it_is_safe(civ):
     assert orders(civ, "escort")[0]["x"] == 1 and orders(civ, "attack")
 
 
-@pytest.mark.parametrize("turn, item", [(10, "UNIT_ARCHER"), (28, "UNIT_BATTERING_RAM")])
-def test_brings_a_ram_when_walls_are_due(civ, turn, item):
+@pytest.mark.parametrize("turn, item", [(10, "UNIT_ARCHER"), (28, "UNIT_ARCHER")])
+def test_no_ram_before_there_are_walls(civ, turn, item):
     army(civ, 5)
     civ.execute(f"W.turn = {turn}")
     civ.execute("PlanOpening = function() end")     # the second city is there already
@@ -1305,3 +1305,19 @@ def test_sends_traders_to_a_city_state_at_peace(civ):
 def test_wants_a_trader_for_a_free_route(civ):
     civ.execute(TRADE)
     assert civ.eval("WantsTrader(Players[0])")
+
+
+@pytest.mark.parametrize("war", [True, False])
+def test_only_soldiers_while_the_attack_is_on(civ, war):
+    # Greece v24, turns 43 to 53: two monuments, a settler, builders and a ram while the army bled at the gates.
+    army(civ, 14)
+    civ.execute("W.war = true; W.turn = 40; PlanOpening = function() end")
+    civ.execute("for i = 2, #UNITS do UNITS[i].x, UNITS[i].y = 5 + i % 4, 10 + math.floor(i / 4) % 3 end")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    assert civ.eval("AttackIsOn(Players[0])")
+    if not war:
+        civ.execute("AttackIsOn = function() return false end")
+    row = civ.eval("(PlanProduction(Players[0], { CanProduce = function() return true end }))")
+    kind = row["UnitType"] or row["BuildingType"]
+    assert (kind in ("UNIT_WARRIOR", "UNIT_ARCHER", "UNIT_SPEARMAN", "UNIT_SWORDSMAN", "UNIT_HORSEMAN")) == war, kind

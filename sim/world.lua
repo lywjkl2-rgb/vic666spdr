@@ -484,6 +484,7 @@ function S.endTurn()
 	-- Ours.
 	local own = cities[0]
 	S.gold = S.gold + S.income
+	if S.turn == 46 and S.waste then own.stock = own.stock - S.waste end   -- what if production goes to something else in the middle of the war
 	-- The opening: a second city and a builder paid for before the army, then the yield of each. The bot orders them
 	-- before the battle starts here; settler = 0 and builder = 0 leave them out.
 	local extra = 0
