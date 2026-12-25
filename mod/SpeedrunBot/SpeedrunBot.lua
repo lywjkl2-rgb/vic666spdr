@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 37
+local VERSION = 38
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -167,8 +167,16 @@ local CIVIC_PRIORITY = { "CIVIC_CODE_OF_LAWS", "CIVIC_CRAFTSMANSHIP", "CIVIC_FOR
 	"CIVIC_EARLY_EMPIRE", "CIVIC_POLITICAL_PHILOSOPHY", "CIVIC_MILITARY_TRADITION",
 	-- On to Professional Army: upgrades at half price.
 	"CIVIC_GAMES_RECREATION", "CIVIC_MILITARY_TRAINING", "CIVIC_DEFENSIVE_TACTICS", "CIVIC_FEUDALISM", "CIVIC_MERCENARIES" }
+-- After a growth phase there are later governments, with more cards: production of what we build, gold and science.
+local GROW_POLICIES = { "POLICY_CHIVALRY", "POLICY_URBAN_PLANNING", "POLICY_PROFESSIONAL_ARMY", "POLICY_CONSCRIPTION", "POLICY_AGOGE",
+	"POLICY_TOWN_CHARTERS", "POLICY_NATURAL_PHILOSOPHY", "POLICY_MERCHANT_CONFEDERATION", "POLICY_CHARISMATIC_LEADER", "POLICY_DISCIPLINE" }
 local POLICY_PRIORITY = { "POLICY_URBAN_PLANNING", "POLICY_AGOGE", "POLICY_PROFESSIONAL_ARMY", "POLICY_CONSCRIPTION", "POLICY_DISCIPLINE" }
-local GOVERNMENT_PRIORITY = { "GOVERNMENT_OLIGARCHY", "GOVERNMENT_CLASSICAL_REPUBLIC", "GOVERNMENT_AUTOCRACY" }
+-- By tier, best first. Later ones have six and eight cards instead of four; going back to an old one means anarchy.
+local GOVERNMENT_TIERS = {
+	{ "GOVERNMENT_OLIGARCHY", "GOVERNMENT_CLASSICAL_REPUBLIC", "GOVERNMENT_AUTOCRACY" },
+	{ "GOVERNMENT_MONARCHY", "GOVERNMENT_THEOCRACY", "GOVERNMENT_MERCHANT_REPUBLIC" },
+	{ "GOVERNMENT_FASCISM", "GOVERNMENT_COMMUNISM", "GOVERNMENT_DEMOCRACY" } }
+FOOT_ARMY = 4                -- foot soldiers from which the +4 of Oligarchy is worth more than two more cards
 local GOVERNOR_PRIORITY = { "GOVERNOR_THE_EDUCATOR", "GOVERNOR_THE_RESOURCE_MANAGER", "GOVERNOR_THE_DEFENDER",
 	"GOVERNOR_THE_BUILDER", "GOVERNOR_THE_MERCHANT", "GOVERNOR_THE_AMBASSADOR", "GOVERNOR_THE_CARDINAL" }
 -- Science for every citizen, then culture; matched against the end of the promotion's name.
@@ -519,19 +527,25 @@ function PolicyPriority()
 		if CountCities(player) < GROW_CITIES then list[#list + 1] = "POLICY_COLONIZATION" end
 		list[#list + 1] = "POLICY_NATURAL_PHILOSOPHY"
 	end
-	for _, name in ipairs(POLICY_PRIORITY) do
+	local legacy = Try("legacy_card", LegacyCard)
+	local foot = legacy and CountFoot(player) >= FOOT_ARMY
+	if foot then list[#list + 1] = legacy end
+	for _, name in ipairs(m_grew and GROW_POLICIES or POLICY_PRIORITY) do
 		if name == "POLICY_AGOGE" and IsRider() then name = "POLICY_MANEUVER" end
+		if name == "POLICY_CHIVALRY" and not IsRider() then name = "POLICY_FEUDAL_CONTRACT" end
 		if name ~= first[1] then list[#list + 1] = name end
 	end
+	if legacy and not foot then list[#list + 1] = legacy end
 	return list
 end
 
 function Rank(policyIndex)
-	for i, name in ipairs(PolicyPriority()) do
+	local list = PolicyPriority()
+	for i, name in ipairs(list) do
 		local row = GameInfo.Policies[name]
 		if row and row.Index == policyIndex then return i end
 	end
-	return #POLICY_PRIORITY + 1
+	return #list + 1
 end
 
 -- Policies to slot in: { slotIndex -> policy row }. Fills empty slots, and replaces a
@@ -629,10 +643,51 @@ end
 function PlanGovernment(player)
 	local culture = player:GetCulture()
 	local current = GameInfo.Governments[culture:GetCurrentGovernment()]
-	if current and current.GovernmentType ~= "GOVERNMENT_CHIEFDOM" then return nil end
-	for _, name in ipairs(GOVERNMENT_PRIORITY) do
-		local row = GameInfo.Governments[name]
-		if row and culture:IsGovernmentUnlocked(row.Hash) then return row end
+	local tier = 0
+	for i, names in ipairs(GOVERNMENT_TIERS) do
+		for _, name in ipairs(names) do if current and current.GovernmentType == name then tier = i end end
+	end
+	if tier == 0 and current and current.GovernmentType ~= "GOVERNMENT_CHIEFDOM" then return nil end
+	if tier > 0 then
+		-- Only while it costs nothing: when a civic has just been completed.
+		if not Try("policy_cost", function() return culture:GetCostToUnlockPolicies() == 0 and not culture:PolicyChangeMade() end) then return nil end
+		if current.GovernmentType == "GOVERNMENT_OLIGARCHY" and CountFoot(player) >= FOOT_ARMY and not HasThrone(player) then return nil end
+	end
+	for i = #GOVERNMENT_TIERS, tier + 1, -1 do
+		for _, name in ipairs(GOVERNMENT_TIERS[i]) do
+			local row = GameInfo.Governments[name]
+			if row and culture:IsGovernmentUnlocked(row.Hash) then return row end
+		end
+	end
+end
+
+-- Melee and anti-cavalry: Oligarchy and the card it leaves behind do nothing for riders, archers and engines.
+function IsFoot(info)
+	return info.PromotionClass == "PROMOTION_CLASS_MELEE" or info.PromotionClass == "PROMOTION_CLASS_ANTI_CAVALRY"
+end
+
+function CountFoot(player)
+	local n = 0
+	for _, unit in player:GetUnits():Members() do if IsArmy(unit) and IsFoot(UnitInfo(unit)) then n = n + 1 end end
+	return n
+end
+
+-- A building of the first tier in the government plaza: with it the first government leaves its bonus behind as a card.
+function HasThrone(player)
+	return Try("has_throne", function()
+		for _, city in player:GetCities():Members() do
+			for _, name in ipairs({ "BUILDING_GOV_CONQUEST", "BUILDING_GOV_WIDE", "BUILDING_GOV_TALL" }) do
+				local row = GameInfo.Buildings[name]
+				if row and city:GetBuildings():HasBuilding(row.Index) then return true end
+			end
+		end
+		return false
+	end)
+end
+
+function LegacyCard()
+	for row in GameInfo.Policies() do
+		if row.PolicyType:find("OLIGARCH") then return row.PolicyType end
 	end
 end
 
@@ -899,6 +954,16 @@ end
 -- Chicago from turn 96 to 123, under its fire, and attacked neither.
 function FirstCity(goal, outlook)
 	if not goal or not goal.city or goal.minor then return nil end
+	-- Not in the middle of an attack: our own crowd makes the way there longer. Poland v37 had the walls of one city down
+	-- to 35, looked at two others for three turns, and had to begin again.
+	if m_assault and AtWarWith(goal.player) then
+		for _, city in Players[goal.player]:GetCities():Members() do
+			if m_target == city:GetX() .. "," .. city:GetY() then
+				local t = AsTarget(Players[goal.player], city:GetX(), city:GetY(), city)
+				if t then return t end
+			end
+		end
+	end
 	local home = HomePlot():GetIndex()
 	local limit = Field(goal.x, goal.y, false, true)[home]
 	if not limit then return nil end
@@ -1044,13 +1109,13 @@ function CityOutlook(target)
 		local walls = district:GetMaxDamage(DefenseTypes.DISTRICT_OUTER) - district:GetDamage(DefenseTypes.DISTRICT_OUTER)
 		local health = district:GetMaxDamage(DefenseTypes.DISTRICT_GARRISON)
 		local total, n = 0, 0
+		local government = GameInfo.Governments[Players[Me()]:GetCulture():GetCurrentGovernment()]
+		local bonus = government and government.GovernmentType == "GOVERNMENT_OLIGARCHY" and 4 or 0
 		for _, unit in Players[Me()]:GetUnits():Members() do
 			local info = GameInfo.Units[unit:GetUnitType()]
-			if (info.Combat or 0) >= MIN_FIGHTER then total, n = total + info.Combat, n + 1 end
+			if (info.Combat or 0) >= MIN_FIGHTER then total, n = total + info.Combat + (IsFoot(info) and bonus or 0), n + 1 end
 		end
 		local strength = n > 0 and total / n or MIN_FIGHTER
-		local government = GameInfo.Governments[Players[Me()]:GetCulture():GetCurrentGovernment()]
-		if government and government.GovernmentType == "GOVERNMENT_OLIGARCHY" then strength = strength + 4 end
 		-- The game's damage formula: 30 at equal strength, e-fold per 25 points.
 		local edge = math.exp((strength - defence - FIGHT_MARGIN) / 25)
 		local perUnit = 30 * edge * 100 / (30 / edge)   -- damage one unit deals before it is spent
@@ -1069,7 +1134,7 @@ function CityOutlook(target)
 		end
 		m_defenders[key] = math.max(m_defenders[key] or 0, around)
 		needed = math.max(ASSAULT_UNITS, needed) + math.max(0, m_defenders[key] - DEFENDERS_FREE)
-		return { defence = defence, walls = walls, district = district, defenders = m_defenders[key],
+		return { defence = defence, walls = walls, district = district, seen = PlayersVisibility[Me()]:IsVisible(target.x, target.y), defenders = m_defenders[key],
 			needed = math.max(ASSAULT_UNITS, math.min(MAX_NEEDED, needed)) }
 	end)
 end
@@ -1154,7 +1219,9 @@ function IsBroke(player)
 end
 
 function WantsSiege(player, outlook)
-	if not outlook or outlook.walls <= 0 then return false end
+	-- From afar a city looks as it did when we last saw it: Poland v37 read "no walls" from turn 71 to 86, met 50 on arrival,
+	-- and had its first engines there on turn 105.
+	if not outlook or outlook.walls <= 0 and (not m_grew or outlook.seen ~= false) then return false end
 	local n = 0
 	for _, unit in player:GetUnits():Members() do if IsSiege(unit) then n = n + 1 end end
 	for _, city in player:GetCities():Members() do
@@ -1496,6 +1563,17 @@ function PlanGrowth(player, queue, city, civil)
 	if can(trader) and WantsTrader(player) then return trader, "unit" end
 	best = army < GROW_ARMY + cities and soldier()
 	if best then return best, "unit" end
+	-- One government plaza, with the Warlord's Throne: two governor titles, and the bonus of Oligarchy stays as a card.
+	best = building("BUILDING_GOV_CONQUEST")
+	if best then return best, "building" end
+	local plaza = GameInfo.Districts and GameInfo.Districts["DISTRICT_GOVERNMENT"]
+	for _, other in player:GetCities():Members() do
+		if plaza and Try("has_district", function() return HasDistrict(other, "DISTRICT_GOVERNMENT") end) ~= false then plaza = nil end
+	end
+	if plaza and Try("has_campus", function() return HasDistrict(city, "DISTRICT_CAMPUS") end) then
+		best, kind, plot = district("DISTRICT_GOVERNMENT")
+		if best then return best, kind, plot end
+	end
 	local camps = 0
 	for _, other in player:GetCities():Members() do
 		if Try("has_district", function() return HasDistrict(other, "DISTRICT_ENCAMPMENT") end) then camps = camps + 1 end

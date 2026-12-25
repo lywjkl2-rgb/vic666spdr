@@ -2074,3 +2074,96 @@ def test_archers_in_the_queue_count_against_walls(civ):
     waits = [e for e in events(civ) if e["ev"] == "waiting"]
     assert waits and waits[-1]["shooters"] == 9 and waits[-1]["possible"]
     assert [e["assault"] for e in events(civ) if e["ev"] == "phase"] == [True]
+
+
+GOVERNMENTS = """
+    local rows = {}
+    for i, n in ipairs({ "CHIEFDOM", "OLIGARCHY", "MONARCHY", "MERCHANT_REPUBLIC" }) do
+        rows[i - 1] = { GovernmentType = "GOVERNMENT_" .. n, Index = i - 1, Hash = 1000 + i }; rows["GOVERNMENT_" .. n] = rows[i - 1] end
+    GameInfo.Governments = rows
+    OPEN, FREE, GOV = {}, true, 1
+    CULTURE = { GetCurrentGovernment = function() return GOV end, IsGovernmentUnlocked = function(_, h) return OPEN[h] or false end,
+        GetCostToUnlockPolicies = function() return FREE and 0 or 50 end, PolicyChangeMade = function() return false end }
+    PLAYER = { GetCulture = function() return CULTURE end, GetUnits = function() return Players[0]:GetUnits() end,
+        GetCities = function() return Players[0]:GetCities() end }
+    local function has(u) return u and u.GovernmentType end
+    function Next() return has(PlanGovernment(PLAYER)) end
+"""
+
+
+def test_takes_a_later_government_when_it_is_free(civ):
+    civ.execute(GOVERNMENTS)
+    assert civ.eval("Next()") is None
+    civ.execute("OPEN[1003], OPEN[1004] = true, true")
+    assert civ.eval("Next()") == "GOVERNMENT_MONARCHY"
+    civ.execute("FREE = false")
+    assert civ.eval("Next()") is None
+    civ.execute("FREE, GOV = true, 3")          # never sideways or back
+    assert civ.eval("Next()") is None
+
+
+@pytest.mark.parametrize("throne", [False, True])
+def test_foot_soldiers_keep_oligarchy_until_its_card_is_there(civ, throne):
+    civ.execute(GOVERNMENTS)
+    for i in range(4):
+        civ.execute(f'AddUnit({40 + i}, "UNIT_WARRIOR", {i}, 1)')
+    civ.execute(f"""
+        GameInfo.Units.UNIT_WARRIOR.PromotionClass = "PROMOTION_CLASS_MELEE"
+        OPEN[1003] = true; HasThrone = function() return {str(throne).lower()} end
+    """)
+    assert civ.eval("Next()") == ("GOVERNMENT_MONARCHY" if throne else None)
+
+
+@pytest.mark.parametrize("foot, first", [(True, True), (False, False)])
+def test_legacy_card_only_for_an_army_on_foot(civ, foot, first):
+    civ.execute(f"""
+        local rows = {{ {{ PolicyType = "POLICY_GOV_OLIGARCHY", Index = 7 }} }}
+        GameInfo.Policies = setmetatable({{}}, {{ __call = function() local i = 0; return function() i = i + 1; return rows[i] end end }})
+        CountFoot = function() return {4 if foot else 0} end
+        LIST = PolicyPriority()
+    """)
+    names = list(civ.eval("LIST").values())
+    assert "POLICY_GOV_OLIGARCHY" in names and (names[-1] != "POLICY_GOV_OLIGARCHY") == first
+
+
+def test_builds_one_government_plaza_and_the_throne(civ):
+    growing(civ, 5)
+    civ.execute("""
+        WantsSettler, WantsBuilder, WantsTrader = function() return false end, function() return false end, function() return false end
+        W.turn = 50; BUILT.BUILDING_MONUMENT, BUILT.BUILDING_LIBRARY = true, true
+        GROW_ARMY, INCOME_WANTED = 0, -99
+        HAVE = { DISTRICT_CAMPUS = true }
+        HasDistrict = function(_, name) return HAVE[name] or false end
+        DistrictPlot = function() return Map.GetPlot(6, 6) end
+        GameInfo.Districts.DISTRICT_GOVERNMENT = { DistrictType = "DISTRICT_GOVERNMENT", Index = 60, Hash = 7100 }
+        GROW_ARM = 99; CountArmy = function() return 99 end
+    """)
+    assert plan(civ) == "DISTRICT_GOVERNMENT"
+    civ.execute("HAVE.DISTRICT_GOVERNMENT = true")
+    assert plan(civ) != "DISTRICT_GOVERNMENT"
+
+
+def test_keeps_the_city_under_attack_as_its_target(civ):
+    marching(civ)
+    civ.execute("""
+        AtWarWith = function() return true end
+        UpdatePhase(Players[0])
+        CityOutlook = function() return { walls = 0, defence = 5, needed = 1, defenders = 0 } end
+        for i = 1, 9 do AddUnit(80 + i, "UNIT_WARRIOR", 10 + i % 3, 9 + i % 2) end
+        StoodStill = function() return 0 end
+        Queued = function() return true end
+        Fire('LocalPlayerTurnBegin'); UpdatePhase(Players[0])
+        BEFORE = FindTarget()
+        FIRST_CITY_GAIN = 99            -- as if our own crowd had made the way there longer
+        Fire('LocalPlayerTurnBegin')
+        AFTER = FindTarget()
+    """)
+    assert [e["assault"] for e in events(civ) if e["ev"] == "phase"] == [True]
+    assert (civ.eval("BEFORE.x"), civ.eval("AFTER.x")) == (12, 12)
+
+
+@pytest.mark.parametrize("seen, wants", [(True, False), (False, True)])
+def test_engines_for_a_city_last_seen_without_walls(civ, seen, wants):
+    marching(civ)
+    civ.execute(f"X = WantsSiege(Players[0], {{ walls = 0, defence = 30, seen = {str(seen).lower()} }})")
+    assert civ.eval("X") == wants
