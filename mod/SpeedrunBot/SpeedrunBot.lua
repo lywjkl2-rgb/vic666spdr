@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 42
+local VERSION = 43
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -57,6 +57,10 @@ ENGINES_PASS = true          -- and engines go past everybody else while walls s
 GROW_ENGINES = 5             -- of them after a growth phase: walls are high by then (simulator: no worse than 3, at times better)
 GROW_ARCHERS = 4             -- after a growth phase, archers at the rally point before the attack on a city without walls
 GROW_ARCHERS_WAIT = 6        -- but no longer than this many turns after there are enough soldiers
+OPEN_ENGINES = 2             -- and no more than this while the city shows no walls
+GIVE_UP = 20                 -- after a growth phase: turns without progress against a city that needs more than we have
+GIVE_UP_ODDS = 1.5           -- that much more (simulator: giving up as soon as it needs more at all loses wars, 73% -> 64%)
+HOLD = 10                    -- then the cities grow this many turns before the next attack
 GROW_MAX_ARMY = 18           -- no more soldiers than this: v38 had 28 in a road for ten, and lost 18 gold a turn
 INCOME_WANTED = 12           -- gold per turn; below it, cities with a library build a commercial hub before more soldiers
 HUBS = 2                     -- so many of them
@@ -236,6 +240,9 @@ local m_still = { turn = 0, n = 0, at = {} }   -- how long the gathering army ha
 local m_stall = {}                 -- { key, health, since }: how long the attack has not hurt the city
 local m_refused = {}               -- "city:item" -> turn until which not to ask for it again
 local m_swapped = {}               -- units that have traded places this turn
+local m_fought = nil               -- "x,y" of the city last attacked
+local m_grind = nil                -- { key, low, walls, since }: how the attack on it goes
+m_holdUntil = 0                    -- no attack before this turn
 local m_faithLogged = nil          -- the last report on the religions of our cities
 local m_waitLogged = 0             -- turn of the last report on the army that gathers
 local m_choice = nil              -- the choice already reported this turn
@@ -967,7 +974,9 @@ function FirstCity(goal, outlook)
 	-- Not in the middle of an attack: our own crowd makes the way there longer. Poland v37 had the walls of one city down
 	-- to 35, looked at two others for three turns, and had to begin again.
 	-- And v39 changed its mind four times between two attacks on the same city, from turn 90 to 97.
-	if (m_assault or m_grew) and AtWarWith(goal.player) then
+	-- Only a city we did attack: in v42 a missionary brought the war on turn 71, the capital came into sight a turn later,
+	-- and for the rest of the game the army walked past it to a lesser city, one by one.
+	if (m_assault or m_grew and m_fought == m_target) and AtWarWith(goal.player) then
 		for _, city in Players[goal.player]:GetCities():Members() do
 			if m_target == city:GetX() .. "," .. city:GetY() then
 				local t = AsTarget(Players[goal.player], city:GetX(), city:GetY(), city)
@@ -1240,7 +1249,7 @@ function WantsSiege(player, outlook)
 			if (row.Bombard or 0) > 0 and city:GetBuildQueue():GetCurrentProductionTypeHash() == row.Hash then n = n + 1 end
 		end
 	end
-	if m_grew then return n < GROW_ENGINES end
+	if m_grew then return n < (outlook.walls > 0 and GROW_ENGINES or OPEN_ENGINES) end
 	return n < SIEGE_ENGINES + (outlook.defence >= STRONG_CITY and 2 or 0)
 end
 function BestSiege(can)
@@ -1343,6 +1352,23 @@ function BestMilitary(can)
 end
 
 -- Gold buys a settler while we want cities, otherwise the best unit: { city, row, params }, or nil.
+-- Libraries and universities make the difference in technology: v42 stood at 38 science from turn 78 to 108 with up to
+-- 400 gold unspent, and bought chariots before.
+function PlanBuildingPurchase(player)
+	if not CityCommandTypes.PARAM_BUILDING_TYPE then return nil end
+	for _, name in ipairs({ "BUILDING_LIBRARY", "BUILDING_MONUMENT", "BUILDING_UNIVERSITY" }) do
+		for _, city in player:GetCities():Members() do
+			local making = city:GetBuildQueue():GetCurrentProductionTypeHash()
+			for _, row in ipairs(Variants(GameInfo.Buildings, GameInfo.BuildingReplaces, "CivUniqueBuildingType", "ReplacesBuildingType", name)) do
+				local p = { [CityCommandTypes.PARAM_BUILDING_TYPE] = row.Hash, [CityCommandTypes.PARAM_YIELD_TYPE] = GameInfo.Yields["YIELD_GOLD"].Index }
+				if making ~= row.Hash and CityManager.CanStartCommand(city, CityCommandTypes.PURCHASE, p) then
+					return { city = city, row = row, params = p }
+				end
+			end
+		end
+	end
+end
+
 function PlanPurchase(player)
 	if m_grew and IsBroke(player) then return nil end
 	local target = FindTarget()
@@ -1356,6 +1382,12 @@ function PlanPurchase(player)
 		and not AttackIsOn(player)
 		and (Turn() >= BUILDER_TURN or CountArmy(player) >= (outlook and outlook.needed + WAVE_UNITS or MAX_ARMY))
 		and WantsBuilder(player) and GameInfo.Units["UNIT_BUILDER"]
+	local calm = m_grew and not settle and (IsGrowing() and CountArmy(player) >= GROW_ARMY or full or Turn() < m_holdUntil)
+	if calm then
+		local plan = Try("building_purchase", function() return PlanBuildingPurchase(player) end)
+		if plan then return plan end
+		if not builder and Turn() < (IsGrowing() and GROW_ARM or m_holdUntil) then return nil end
+	end
 	if not settle and not ram and not archer and not builder and full then return nil end
 	for _, city in player:GetCities():Members() do
 		local p = {}
@@ -1389,7 +1421,7 @@ function DoPurchase(player)
 	local plan = PlanPurchase(player)
 	if not plan then return false end
 	m_asked.purchase = { n = 1, at = m_clock, done = true }
-	Log("purchase", { item = plan.row.UnitType, gold = player:GetTreasury():GetGoldBalance() })
+	Log("purchase", { item = plan.row.UnitType or plan.row.BuildingType, gold = player:GetTreasury():GetGoldBalance() })
 	CityManager.RequestCommand(plan.city, CityCommandTypes.PURCHASE, plan.params)
 	return true
 end
@@ -1573,6 +1605,8 @@ function PlanGrowth(player, queue, city, civil)
 	best = building("BUILDING_LIBRARY")
 	if best then return best, "building" end
 	if can(trader) and WantsTrader(player) then return trader, "unit" end
+	best = not broke and building("BUILDING_UNIVERSITY")
+	if best then return best, "building" end
 	best = army < GROW_ARMY + cities and soldier()
 	if best then return best, "unit" end
 	-- One government plaza, with the Warlord's Throne: two governor titles, and the bonus of Oligarchy stays as a card.
@@ -1614,7 +1648,7 @@ function PlanProduction(player, queue, city)
 		-- Walls and nothing to break them with: that comes first, or the soldiers there wait for ever.
 		local engine = CountRams(player) == 0 and WantsSiege(player, outlook) and BestSiege(can)
 		if engine then return engine, "unit" end
-		civil = IsBroke(player) or CountArmy(player) >= math.min(GROW_MAX_ARMY, math.max(MAX_ARMY, (outlook and outlook.needed or 0) + 2 * WAVE_UNITS))
+		civil = IsBroke(player) or Turn() < m_holdUntil or CountArmy(player) >= math.min(GROW_MAX_ARMY, math.max(MAX_ARMY, (outlook and outlook.needed or 0) + 2 * WAVE_UNITS))
 	end
 	if city and (IsGrowing() or civil) then
 		local plan = Try("plan_growth", function()
@@ -2216,6 +2250,17 @@ function Queued(unit, rally)
 	return Turn() - s.since >= QUEUE_TURNS and Distance(unit, rally) <= QUEUE_RADIUS
 end
 
+-- An attack that neither hurts the city nor has the soldiers for it. v42 went on with one from turn 94 to 125: the city
+-- was never touched, a dozen units died a few at a time, and science stood still.
+function Hopeless(key, outlook, needed, ours)
+	if not m_grew or not outlook.district then return false end
+	local left = outlook.walls - outlook.district:GetDamage(DefenseTypes.DISTRICT_GARRISON)
+	if not m_grind or m_grind.key ~= key or outlook.walls > m_grind.walls or left < m_grind.low then
+		m_grind = { key = key, low = left - 5, walls = outlook.walls, since = Turn() }
+	end
+	return Turn() - m_grind.since >= GIVE_UP and needed >= GIVE_UP_ODDS * ours
+end
+
 function UpdatePhase(player)
 	Try("seen", LogSeen)
 	local target = FindTarget()
@@ -2299,6 +2344,10 @@ function UpdatePhase(player)
 	local outnumbered = Try("field", function() return UpdateField(target, outlook, soldiers) end)
 	if assault then
 		assault = possible and (finish or front >= REGROUP_BELOW and not outnumbered or #waiting >= needed)
+		if assault and not finish and outlook and Hopeless(key, outlook, needed, front + #waiting) then
+			assault, m_holdUntil = false, Turn() + HOLD
+			Log("give_up", { at = key, needed = needed, front = front, waiting = #waiting, defence = outlook.defence, walls = outlook.walls })
+		end
 	else
 		-- Archers do as much damage as warriors and take none back: against a real army wait for them,
 		-- but not until the walls are up.
@@ -2308,7 +2357,7 @@ function UpdatePhase(player)
 		-- died; a crossbow does as much for nothing. The walls went up ten turns later.
 		if m_grew and open and #waiting >= needed and archers < GROW_ARCHERS and not stuck and not target.minor
 			and Turn() - (m_still.since or Turn()) < GROW_ARCHERS_WAIT then lack = true end
-		assault = possible and (finish or #waiting >= needed and not lack)
+		assault = possible and (finish or #waiting >= needed and not lack and Turn() >= m_holdUntil)
 	end
 	if outlook then
 		m_outlook = (target.minor and "도시국가" or target.capital and "수도" or "상대 도시") .. " 방어력 " .. math.floor(outlook.defence + 0.5) .. (outlook.walls > 0 and " + 성벽" or "")
@@ -2331,6 +2380,7 @@ function UpdatePhase(player)
 			Log("storm", { units = staged, front = front })
 		end
 	end
+	if not assault then m_grind = nil else m_fought = key end
 	if assault ~= m_assault then
 		m_assault, m_lastFight = assault, Turn()
 		Log("phase", { assault = assault, gathered = #waiting, front = front, needed = needed, defenders = outlook and outlook.defenders,
@@ -2431,7 +2481,10 @@ function PlanHeretic(unit)
 	end
 	if not best then return nil end
 	local key = best.x .. "," .. best.y
-	if reach[Map.GetPlot(best.x, best.y):GetIndex()] and not mine[key] and not m_badPlots[key]
+	local near = reach[Map.GetPlot(best.x, best.y):GetIndex()] or false
+	Log("heretic", { id = unit:GetID(), at = key, distance = bestDistance, reach = near, taken = mine[key], bad = m_badPlots[key] })
+	-- Next to it: whether the game lists a plot with a foreigner as one to walk to is not known.
+	if (near or bestDistance == 1) and not mine[key] and not m_badPlots[key]
 		and Survives(unit, best.x, best.y, 100 - unit:GetDamage()) then
 		local plan = PlanMove(unit, "heretic", best.x, best.y)
 		if plan then return plan end

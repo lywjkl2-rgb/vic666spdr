@@ -2252,6 +2252,32 @@ def test_goes_at_once_with_enough_archers(civ):
 def test_keeps_the_target_between_two_attacks(civ):
     marching(civ)
     civ.execute("""
+        GROW_ARCHERS = 0
+        AtWarWith = function() return true end
+        UpdatePhase(Players[0])
+        CityOutlook = function() return { walls = 0, defence = 5, needed = 1, defenders = 0 } end
+        for i = 1, 9 do AddUnit(80 + i, "UNIT_WARRIOR", 10 + i % 3, 9 + i % 2) end
+        StoodStill = function() return 0 end
+        Queued = function() return true end
+        Fire('LocalPlayerTurnBegin'); UpdatePhase(Players[0])
+        BEFORE = FindTarget()
+        Hopeless = function() return true end
+        function Next(n) W.turn = W.turn + n; Fire('LocalPlayerTurnBegin'); UpdatePhase(Players[0]) end
+        Next(1)
+        FIRST_CITY_GAIN = 99
+        Fire('LocalPlayerTurnBegin')
+        AFTER = FindTarget()
+        Next(1); Next(HOLD - 1)
+    """)
+    # Called off, and the next attack only after the pause.
+    assert [(e["turn"], e["assault"]) for e in events(civ) if e["ev"] == "phase"] == [(20, True), (21, False), (31, True)]
+    assert (civ.eval("BEFORE.x"), civ.eval("AFTER.x")) == (12, 12)
+
+
+def test_war_alone_does_not_fix_the_target(civ):
+    # Poland v42: war over a missionary on turn 71, the capital in sight on 72, and the lesser city stayed the target.
+    marching(civ)
+    civ.execute("""
         AtWarWith = function() return true end
         CityOutlook = function() return { walls = 50, defence = 90, needed = 18, defenders = 4 } end
         UpdatePhase(Players[0])
@@ -2260,8 +2286,55 @@ def test_keeps_the_target_between_two_attacks(civ):
         Fire('LocalPlayerTurnBegin')
         AFTER = FindTarget()
     """)
-    assert [e["assault"] for e in events(civ) if e["ev"] == "phase" and e["assault"]] == []
-    assert (civ.eval("BEFORE.x"), civ.eval("AFTER.x")) == (12, 12)
+    assert (civ.eval("BEFORE.x"), civ.eval("AFTER.x")) == (12, 18)
+
+
+def test_gives_up_only_without_progress_and_soldiers(civ):
+    marching(civ)
+    civ.execute("""
+        O = { walls = 50, district = { GetDamage = function() return 0 end } }
+        function Ask(turns, needed) W.turn = W.turn + turns; return Hopeless("a", O, needed, 9) end
+        A = Ask(0, 18); B = Ask(GIVE_UP - 1, 18); C = Ask(1, 12); D = Ask(0, 18)
+        O.walls = 30; E = Ask(1, 18); F = Ask(GIVE_UP, 18)
+        O.walls = 100; G = Ask(1, 18)
+    """)
+    assert [bool(civ.eval(x)) for x in "ABCDEFG"] == [False, False, False, True, False, True, False]
+
+
+def test_buys_buildings_with_idle_gold_while_growing(civ):
+    growing(civ, 5)
+    civ.execute("""
+        CityCommandTypes.PARAM_BUILDING_TYPE = 9
+        WantsSettler, WantsBuilder = function() return false end, function() return false end
+        ALLOWED = GameInfo.Buildings.BUILDING_MONUMENT.Hash
+        CityManager.CanStartCommand = function(_, _, p) return p[9] == ALLOWED or p[1] ~= nil end
+        A = PlanPurchase(Players[0])
+        CITIES[1].prod = ALLOWED                       -- under construction already
+        B = PlanPurchase(Players[0])
+    """)
+    assert civ.eval("A.row.BuildingType") == "BUILDING_MONUMENT"
+    assert civ.eval("B") is None                       # saves up instead of buying a chariot
+
+
+def test_two_engines_for_a_city_without_walls(civ):
+    marching(civ, 0)
+    civ.execute("""
+        IsSiege = function() return true end
+        P = { GetCities = function() return Players[0]:GetCities() end, GetUnits = function() return { Members = function()
+            local i = 0; return function() i = i + 1; if i <= 2 then return i, {} end end end } end }
+        A = WantsSiege(P, { walls = 0, seen = false, defence = 30 }); B = WantsSiege(P, { walls = 50, seen = false, defence = 30 })
+    """)
+    assert (civ.eval("A"), civ.eval("B")) == (False, True)
+
+
+def test_enters_a_plot_next_to_it_that_the_game_does_not_list(civ):
+    holy(civ, 0, 1, 0, (6, 5))
+    civ.execute("""
+        AddUnit(60, "UNIT_WARRIOR", 5, 5); WAR = true
+        UnitManager.GetReachableMovement = function() return {} end
+        PLAN = PlanHeretic(Players[0]:GetUnits():FindID(60))
+    """)
+    assert (civ.eval("PLAN.name"), civ.eval("PLAN.x"), civ.eval("PLAN.y")) == ("heretic", 6, 5)
 
 
 def test_engines_still_swap_when_the_city_has_just_gone(civ):
