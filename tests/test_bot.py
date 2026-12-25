@@ -1504,3 +1504,43 @@ def test_leaves_room_below_the_limit_of_200_locals():
         if line.startswith("local "):
             n += 1 if line.startswith("local function") else len(line[6:].split("=")[0].split("--")[0].split(","))
     assert n <= 130, n
+
+
+def test_goes_straight_on_to_the_capital_when_it_turns_up(civ):
+    # Poland v30: at war since a moment, the capital came into sight and the ten who were there were called off.
+    army(civ, 10)
+    place(civ, *AT_RALLY, (5, 10), (5, 12), (7, 12), (6, 13))
+    clicks(civ, 2)
+    civ.eval("Run")(6)
+    assert civ.eval("W.war")
+    civ.execute("""
+        local real = FindTarget
+        FindTarget = function()
+            local t = real(); if not t then return t end
+            local o = {}; for k, v in pairs(t) do o[k] = v end
+            o.x = o.x - 1; return o
+        end
+    """)
+    civ.eval("Run")(3)
+    changed = [e for e in events(civ) if e["ev"] == "target"]
+    assert changed[-1].get("carry_on") is True
+    assert not [e for e in events(civ) if e["ev"] == "phase" and not e["assault"]]
+
+
+def test_the_wounded_stay_and_heal_on_a_flood_plain(civ):
+    # Poland v30: a chariot with 29 health walked to and fro between two plots from turn 50 to 64 and never healed.
+    civ.execute("""
+        GameInfo.Features = { [3] = { FeatureType = 'FEATURE_FLOODPLAINS' } }
+        FEATURES["6,10"] = 3
+        AddUnit(40, "UNIT_WARRIOR", 6, 10)
+        UNIT = Players[0]:GetUnits():FindID(40)
+        Explores = function() return false end
+    """)
+    healthy = civ.eval("PlanEvade(UNIT) ~= nil")
+    civ.execute("""
+        for i = 1, 60 do
+            local name, value = debug.getupvalue(PlanEvade, i)
+            if name == "m_healing" then value[40] = true end
+        end
+    """)
+    assert healthy and not civ.eval("PlanEvade(UNIT) ~= nil")

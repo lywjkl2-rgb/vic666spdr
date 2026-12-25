@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 30
+local VERSION = 31
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -36,6 +36,10 @@ RALLY_DISTANCE = 4           -- rally point's distance from the enemy capital
 RALLY_LIMIT = 14             -- and at most, where their borders keep us from getting closer
 RALLY_DETOUR = 5            -- movement points the usual rally point may cost beyond one in front of the border
 STEP_GAIN = 8                -- a lesser city of the enemy comes before the capital only if it is this much closer
+CARRY_ON = 10                 -- units this close to a new target go straight on to it
+RAM_ESCORT = 2                -- soldiers next to a plot that make it safe for the ram during the attack
+RAM_SAFE = 1                  -- unless an enemy is this close to it
+STALLED_TURNS = 3             -- an attack that has not scratched the walls for so long changes its ways
 PATIENCE = 5                 -- turns to wait for the full number once ASSAULT_UNITS are there; then one fewer each turn
 STUCK_TURNS = 4              -- the army has not moved for this long: attack from where it stands
 RALLY_RADIUS = 2             -- units wait this close to the rally point
@@ -178,6 +182,7 @@ local m_siegeSpots = {}            -- unitID -> plot next to the enemy capital i
 local m_siegeLogged = nil
 local m_over = false               -- the game has been won or lost
 local m_still = { turn = 0, n = 0, at = {} }   -- how long the gathering army has stood still, and where
+local m_stall = {}                 -- { key, health, since }: how long the attack has not hurt the city
 local m_clues = 0                  -- cities known of the rival whose capital is still hidden
 local m_refreshed = nil            -- turn on which all policy cards were put in again
 local m_rally = nil                -- { x, y, tx, ty }: where the army gathers for that target
@@ -1396,7 +1401,7 @@ end
 -- Off a plot that burns; off a flood plain too for those who only wait.
 function PlanEvade(unit)
 	local here = Hazard(Map.GetPlot(unit:GetX(), unit:GetY()))
-	if here == 0 or (here < NEAR_FIRE and (m_assault and m_committed[unit:GetID()] or Explores(unit))) then return nil end   -- on the move: stepping aside costs the turn
+	if here == 0 or (here < NEAR_FIRE and (m_assault and m_committed[unit:GetID()] or m_healing[unit:GetID()] or Explores(unit))) then return nil end   -- on the move: stepping aside costs the turn
 	local best, bestScore
 	for _, plot in ipairs(ReachablePlots(unit)) do
 		local danger = Hazard(plot)
@@ -1618,6 +1623,30 @@ function PlanHunt(unit)
 	return PlanStep(unit, "hunt", m_focus.x, m_focus.y, m_focus, keep)
 end
 
+-- Poland v30: from turn 70 to 83 the archers stood three plots from the walls and shot at whoever came out; the city
+-- was not hit once. Sending them up to the walls looks obvious but loses battles (simulator, 240 each: 38 to 28 percent).
+function Stalled() return m_assault and m_stall.since ~= nil and Turn() - m_stall.since >= STALLED_TURNS end
+function WatchStall(target, outlook)
+	if not m_assault or not outlook or outlook.walls <= 0 then m_stall = {} return end
+	local key = target.x .. "," .. target.y
+	if m_stall.key ~= key or outlook.walls < m_stall.walls then
+		m_stall = { key = key, walls = outlook.walls, since = Turn() }
+	elseif Stalled() and not m_stall.told then
+		m_stall.told = true
+		Log("stalled", { walls = outlook.walls, archers = Firepower(Players[Me()]) })
+	end
+	m_stall.walls = outlook.walls
+end
+
+function CarryOn(player, target)
+	local outlook, near = CityOutlook(target), 0
+	if not outlook or not AtWarWith(target.player) then return false end
+	for _, unit in player:GetUnits():Members() do
+		if m_committed[unit:GetID()] and not m_healing[unit:GetID()] and Distance(unit, target) <= CARRY_ON then near = near + 1 end
+	end
+	return near >= outlook.needed
+end
+
 function UpdatePhase(player)
 	Try("seen", LogSeen)
 	local target = FindTarget()
@@ -1626,9 +1655,13 @@ function UpdatePhase(player)
 	local key = target and target.x .. "," .. target.y
 	if key ~= m_target then            -- the city was taken, or a better one turned up: gather anew
 		local was = m_step
-		m_target, m_assault, m_committed = key, false, {}
+		-- Poland v30 declared war on turn 62, saw the capital a moment later and changed to it: the ten who were there
+		-- with a ram were called off, and by turn 70 its strength had gone from 28 to 43.
+		local on = m_assault and target and target.player == m_targetOwner and Try("carry_on", function() return CarryOn(player, target) end)
+		m_target = key
+		if not on then m_assault, m_committed = false, {} end
 		m_targetOwner = target and target.player
-		Log("target", { at = key or "", minor = target and target.minor, distance = target and target.distance,
+		Log("target", { at = key or "", carry_on = on or nil, minor = target and target.minor, distance = target and target.distance,
 			was_needed = was and was.needed, was_defenders = was and was.defenders, was_walls = was and was.walls })
 	end
 	if not rally then m_assault, m_clearing = false, false return end
@@ -1720,6 +1753,7 @@ function UpdatePhase(player)
 		Log("phase", { assault = assault, gathered = #waiting, front = front, needed = needed, defenders = outlook and outlook.defenders,
 			defence = outlook and outlook.defence, walls = outlook and outlook.walls })
 	end
+	WatchStall(target, outlook)
 end
 
 function PlanWar(player)
@@ -1831,6 +1865,14 @@ function PlanAttack(unit, last)
 			if not t.city then score = score + WEIGHT.focus * math.max(0, see.hurt - see.dealt) end
 			if worth and (not best or score > bestScore) then best, bestScore, t.see = t, score, see end
 		end
+	end
+	if ranged and m_assault and goal and goal.city and not (best and best.city) and Distance(unit, goal) <= (info.Range or 1)
+		and m_stall.noShot ~= Turn() then
+		m_stall.noShot = Turn()
+		local see = Try("combat_preview", function() return Preview(unit, goal.x, goal.y, true) end)
+		Log("no_shot", { id = unit:GetID(), x = unit:GetX(), y = unit:GetY(), dealt = see and see.dealt, hurt = see and see.hurt, health = see and see.health,
+			danger = Danger(unit, unit:GetX(), unit:GetY()), moves = Try("moves", function() return unit:GetMovesRemaining() end),
+			order = CanOrder(unit, UnitOperationTypes.RANGE_ATTACK, { [UnitOperationTypes.PARAM_X] = goal.x, [UnitOperationTypes.PARAM_Y] = goal.y }) })
 	end
 	if not best then return nil end
 	local p = {}
@@ -2266,7 +2308,10 @@ function PlanView(unit, spot)
 	if m_attacked[id] or not PlayersVisibility[Me()]:IsVisible(spot.x, spot.y) or CanOrder(unit, UnitOperationTypes.RANGE_ATTACK,
 		{ [UnitOperationTypes.PARAM_X] = spot.x, [UnitOperationTypes.PARAM_Y] = spot.y }) then return nil end
 	local to = ">" .. spot.x .. "," .. spot.y
-	m_noView[unit:GetX() .. "," .. unit:GetY() .. to] = true
+	-- Out of movement is no reason to think that nothing can be seen from here.
+	if not Try("moves", function() return unit:GetMovesRemaining() <= 0 end) then
+		m_noView[unit:GetX() .. "," .. unit:GetY() .. to] = true
+	end
 	local best, bestScore
 	for _, plot in ipairs(ReachablePlots(unit)) do
 		local x, y = plot:GetX(), plot:GetY()
@@ -2349,6 +2394,17 @@ function PlanRam(unit)
 	local function safe(plot)
 		if escorts[plot:GetIndex()] then return true end
 		local x, y = plot:GetX(), plot:GetY()
+		if Stalled() then      -- v30: it waited for a soldier on its very plot, and stood still for ten turns
+			local around = 0
+			for dir = 0, 5 do
+				local near = Map.GetAdjacentPlot(x, y, dir)
+				if near and escorts[near:GetIndex()] then around = around + 1 end
+			end
+			for _, e in ipairs(enemies) do
+				if Map.GetPlotDistance(x, y, e:GetX(), e:GetY()) <= RAM_SAFE then around = 0 end
+			end
+			if around >= RAM_ESCORT then return not plot:IsWater() end
+		end
 		if AtWarWith(target.player) and Map.GetPlotDistance(x, y, target.x, target.y) <= RALLY_DISTANCE then return false end
 		for _, e in ipairs(enemies) do
 			if Map.GetPlotDistance(x, y, e:GetX(), e:GetY()) <= THREAT_DISTANCE then return false end
