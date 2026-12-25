@@ -4,12 +4,17 @@
 -- It only reads what the player can see.
 -- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
 
-local VERSION = 22
+local VERSION = 23
 local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 local END_TURN_RETRY_SECONDS = 3
 local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
 -- Rush plan: one city, all production and gold into units, take the enemy capital.
 local RUSH_CITIES = 1
+-- Greece v22 fought from one city and was outproduced by turn 40. A second city and a builder come before the
+-- army, unless the enemy is close enough to be overrun first.
+local OPENING_ARMY = 2             -- soldiers to have before that
+local OPENING_CITIES = 2
+local OPENING_DISTANCE = 7
 local RUSH_UNTIL_TURN = 60         -- no win by then: expand to LATE_CITIES as well
 local LATE_CITIES = 3
 local FAR_TURN = 12                -- enemy capital still unknown by then, or further away than
@@ -37,6 +42,7 @@ local WEIGHT = {
 	loot = 25,                     -- pillaging for gold, science, culture or faith
 }
 local SIEGE_STEPS = 2              -- detour, in movement points, worth making per extra tile closed off around the city
+local LATE_MOVES = 6               -- when a new era begins it can take this many seconds
 local SETTLE_SECONDS = 0.4         -- after a turn begins, until units have their movement back
 local ATTACK_SECONDS = 4           -- attacks are animated, their result shows up late
 local RETRY_SECONDS = 1.5          -- wait this long for an order to take effect
@@ -177,6 +183,9 @@ local m_targetOwner = nil
 local m_healing = {}               -- unit -> resting until nearly healthy
 local m_enemies, m_enemiesAt = {}, nil   -- what can hurt us, worked out once per tick
 local m_tradeOp = nil              -- the game's name for plundering a trade route, false if there is none
+local m_late = false               -- logged that they do not
+local m_moved = false              -- the units have their movement back this turn
+local m_openers = 0                -- builders ordered as part of the opening
 local m_quick = false              -- the city can be had now
 local m_finish = false             -- the city is about to fall
 local m_leaderSince, m_leaderTries = nil, 0   -- since when a leader has been on screen; attempts to end the talk
@@ -952,6 +961,16 @@ function DoPurchase(player)
 	return true
 end
 
+-- A second city and one builder before the army grows. Not with a war on, and not next door to the enemy.
+function PlanOpening(player, can)
+	local target = FindTarget()
+	if Turn() >= BUILDER_TURN or CountArmy(player) < OPENING_ARMY or m_assault
+		or (target and (target.minor or target.distance <= OPENING_DISTANCE or AtWarWith(target.player))) then return nil end
+	local settler, builder, home = GameInfo.Units["UNIT_SETTLER"], GameInfo.Units["UNIT_BUILDER"], HomePlot()
+	if can(settler) and WantsSettler(player, OPENING_CITIES) and home and FindCitySite(home) then return settler end
+	if m_openers == 0 and can(builder) and WantsBuilder(player) then return builder end
+end
+
 function PlanProduction(player, queue)
 	local function can(row) return row and queue:CanProduce(row.Hash, false, true) end
 
@@ -965,6 +984,9 @@ function PlanProduction(player, queue)
 
 	local ram = GameInfo.Units["UNIT_BATTERING_RAM"]
 	if WantsRam(player) and can(ram) then return ram, "unit" end
+
+	local opening = Try("opening", function() return PlanOpening(player, can) end)
+	if opening then return opening, "unit" end
 
 	local best = BestMilitary(can)
 	local monument = GameInfo.Buildings["BUILDING_MONUMENT"]
@@ -998,6 +1020,7 @@ function DoProduction(player)
 			elseif may then
 				ask.what = row.Hash
 				if row.UnitType == "UNIT_SCOUT" then m_scouted = true end
+				if row.UnitType == "UNIT_BUILDER" then m_openers = m_openers + 1 end
 				local p = {}
 				if kind == "unit" then p[CityOperationTypes.PARAM_UNIT_TYPE] = row.Hash
 				else p[CityOperationTypes.PARAM_BUILDING_TYPE] = row.Hash end
@@ -2764,6 +2787,19 @@ function OpenPlayerScreen()
 	end
 end
 
+-- At the start of a turn everybody can move. Greece v22, turn 31: a new era began, the movement came back
+-- late, and the bot ended the turn with the whole army standing in front of a city without a garrison.
+function MovesPending()
+	if m_clock - m_turnStart >= LATE_MOVES then return false end
+	for _, unit in Players[Me()]:GetUnits():Members() do
+		if IsArmy(unit) and unit:GetMovesRemaining() <= 0 then
+			if not m_late then m_late = true; Log("moves_late", { id = unit:GetID() }) end
+			return true
+		end
+	end
+	return false
+end
+
 function Tick()
 	local player = Players[Me()]
 	if m_over or not player then return end
@@ -2771,6 +2807,8 @@ function Tick()
 	if not player:IsTurnActive() then return end
 	-- Units get their movement back a moment after the turn begins; ending it before wastes the turn.
 	if m_clock - m_turnStart < SETTLE_SECONDS then return end
+	if not m_moved and Try("moves", MovesPending) then return end
+	m_moved = true
 	-- The next turn can look active before it has begun; orders given then would be forgotten.
 	if m_endTurnAt and m_clock - m_endTurnAt < END_TURN_RETRY_SECONDS then return end
 	Confirm("tick")
@@ -2884,7 +2922,7 @@ function OnTurnBegin()
 	Try("suzerains", LogSuzerains)
 	if m_endTurnAt then Confirm("end_turn") end
 	m_endTurnAt, m_lastBlock = nil, nil
-	m_turnStart = m_clock
+	m_turnStart, m_moved, m_late = m_clock, false, false
 	m_unitOrders, m_asked, m_badPlots, m_attacked = {}, {}, {}, {}
 	m_fields, m_failedAttacks, m_foundAt, m_resting = {}, {}, nil, {}
 	m_pendingMove, m_problem, m_forced = nil, nil, nil

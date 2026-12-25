@@ -484,7 +484,13 @@ function S.endTurn()
 	-- Ours.
 	local own = cities[0]
 	S.gold = S.gold + S.income
-	own.stock = own.stock + S.ourRate * (1 + 0.01 * S.turn)
+	-- The opening: a second city and a builder paid for before the army, then the yield of each. The bot orders them
+	-- before the battle starts here; settler = 0 and builder = 0 leave them out.
+	local extra = 0
+	if S.turn == S.start + 1 then own.stock = own.stock - (S.settler or 0) - (S.builder or 0) end
+	if S.settler and S.turn >= S.start + 12 and S.settler > 0 then extra = extra + math.min(5, 2 + 0.15 * (S.turn - S.start - 12)) end
+	if S.builder and S.turn >= S.start + 8 and S.builder > 0 then extra = extra + (S.mines or 2) end
+	own.stock = own.stock + S.ourRate * (1 + 0.01 * S.turn) + extra
 	local row = own.prod ~= 0 and GameInfo.Units[own.prod - 1001]
 	if row and own.stock >= row.Cost then own.stock = own.stock - row.Cost; spawn(0, row.UnitType, own.x, own.y); own.prod = 0
 	elseif not row then own.prod, own.stock = 0, math.min(own.stock, 30) end

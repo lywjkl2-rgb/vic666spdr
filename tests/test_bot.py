@@ -486,6 +486,7 @@ def test_ram_walks_alone_where_it_is_safe(civ):
 def test_brings_a_ram_when_walls_are_due(civ, turn, item):
     army(civ, 5)
     civ.execute(f"W.turn = {turn}")
+    civ.execute("PlanOpening = function() end")     # the second city is there already
     clicks(civ, 2)
     civ.eval("Run")(8)
     assert next(e for e in events(civ) if e["ev"] == "production")["item"] == item
@@ -734,6 +735,7 @@ def test_archers_stay_two_plots_away(civ):
 
 def test_trains_archers_behind_enough_soldiers(civ):
     army(civ, 5)
+    civ.execute("PlanOpening = function() end")     # the second city is there already
     clicks(civ, 2)
     civ.eval("Run")(8)
     assert next(e for e in events(civ) if e["ev"] == "production")["item"] == "UNIT_ARCHER"
@@ -1248,3 +1250,23 @@ def test_no_arrows_at_a_fallen_city():
     lua = battle_scene()
     lua.execute("CITY.health = 1; W1 = Put(0, 'UNIT_WARRIOR', -1, 0); W1.promo = true; W1.damage = 58; Put(0, 'UNIT_ARCHER', 2, 0); SimTurn()")
     assert lua.eval("SIM.won") and lua.eval("SIM.stats.city[1]") == 1
+
+
+@pytest.mark.parametrize("enemy, item", [((10, 15), "UNIT_SETTLER"), ((9, 9), "UNIT_WARRIOR")])
+def test_a_second_city_before_the_army(civ, enemy, item):
+    # Greece v22: one city against two or three; from turn 39 on it took more damage than it dealt.
+    civ.execute(f"AddEnemy{enemy}; AddUnit(3, 'UNIT_WARRIOR', 5, 6); AddUnit(4, 'UNIT_WARRIOR', 6, 6); W.turn = 8")
+    clicks(civ, 2)
+    civ.eval("Run")(5)
+    assert next(e for e in events(civ) if e["ev"] == "production")["item"] == item
+
+
+def test_waits_for_movement_that_comes_back_late(civ):
+    # Greece v22, turn 31: a new era, nobody could move yet, and the turn was ended.
+    civ.execute("AddEnemy(10, 15)")
+    clicks(civ, 2)
+    civ.eval("Run")(3)
+    civ.execute("W.lag = 4.5")
+    civ.eval("Run")(15)
+    ends = [e["seconds"] for e in events(civ) if e["ev"] == "end_turn"]
+    assert ends[-1] >= 4.5 and any(e["ev"] == "moves_late" for e in events(civ))
