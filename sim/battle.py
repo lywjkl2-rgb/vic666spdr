@@ -75,7 +75,7 @@ def source(rev=None):
 
 def with_settings(code, settings):
     for name, value in settings.items():
-        code, n = re.subn(rf"^local {name} = [-\d.]+", f"local {name} = {value}", code, flags=re.M)
+        code, n = re.subn(rf"^((?:local )?){name} = [-\d.]+", rf"\g<1>{name} = {value}", code, flags=re.M)
         assert n == 1, name
     return code
 
@@ -114,7 +114,7 @@ def report(name, results):
 
 def tune(pool, code, rounds, battles, extra, save=None, size=20, keep=5):
     """Cross-entropy search: try settings around the best so far, narrow in on what works."""
-    now = {k: float(re.search(rf"^local {k} = ([-\d.]+)", code, re.M).group(1)) for k in TUNABLE}
+    now = {k: float(re.search(rf"^(?:local )?{k} = ([-\d.]+)", code, re.M).group(1)) for k in TUNABLE}
     mean, spread = dict(now), {k: (b - a) / 4 for k, (a, b) in TUNABLE.items()}
     first = 0
     if save and Path(save).exists():          # go on where the last run stopped

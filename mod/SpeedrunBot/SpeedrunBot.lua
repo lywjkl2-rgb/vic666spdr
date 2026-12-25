@@ -2,45 +2,46 @@
 -- ADVISE shows the recommended moves on screen; AUTO plays them (used to test and tune the advice).
 -- Plan* functions only decide, Do* functions carry the decision out, so both modes agree.
 -- It only reads what the player can see.
--- Functions are global on purpose: Lua allows 200 locals per file, and this context has its own globals.
+-- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
+-- show up in the game), and this context has its own globals.
 
-local VERSION = 29
-local TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
-local END_TURN_RETRY_SECONDS = 3
-local MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
+local VERSION = 30
+TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
+END_TURN_RETRY_SECONDS = 3
+MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
 -- Rush plan: one city, all production and gold into units, take the enemy capital.
-local RUSH_CITIES = 1
+RUSH_CITIES = 1
 -- Greece v22 fought from one city and was outproduced by turn 40. A second city and a builder come before the
 -- army, unless the enemy is close enough to be overrun first.
-local OPENING_ARMY = 2             -- soldiers to have before that
-local OPENING_CITIES = 2
-local WAR_RESERVE = 10             -- soldiers beyond the number needed that are still trained while the attack is on
-local LOW_INCOME = 5              -- gold per turn below which the upkeep of the army comes first
-local WAR_GOLD = 4                 -- not with less gold than this: more soldiers could not be paid
-local OPENING_DISTANCE = 7
-local RUSH_UNTIL_TURN = 60         -- no win by then: expand to LATE_CITIES as well
-local LATE_CITIES = 3
-local FAR_TURN = 12                -- enemy capital still unknown by then, or further away than
-local FAR_DISTANCE = 12            -- this: more cities first, a one-city rush arrives too late
-local ASSAULT_UNITS = 8            -- healthy units at the rally point before we attack together, at least
-local MAX_NEEDED = 18              -- and at most, however strong the city
-local FIGHT_MARGIN = 5             -- strength the city turns out to have on top of the number shown
-local HEALING_ALLOWANCE = 1.5      -- damage to plan for, relative to the city's health
-local HARD = 12                    -- needing this many: look for an easier city first. Well above ASSAULT_UNITS, or any three guards will do
-local LONG_SIEGE = 9               -- needing this many units: bring a battering ram even without walls in sight
-local MIN_CITY_DAMAGE = 5          -- hitting a city for less (walls, no ram) only loses units
-local WAVE_UNITS = 2               -- reinforcements leave the rally point in groups of this size
-local REGROUP_BELOW = 3            -- healthy units left at the front: fall back and gather again
-local RALLY_DISTANCE = 4           -- rally point's distance from the enemy capital
-local RALLY_LIMIT = 14             -- and at most, where their borders keep us from getting closer
-local RALLY_DETOUR = 5            -- movement points the usual rally point may cost beyond one in front of the border
-local STEP_GAIN = 8                -- a lesser city of the enemy comes before the capital only if it is this much closer
-local PATIENCE = 5                 -- turns to wait for the full number once ASSAULT_UNITS are there; then one fewer each turn
-local STUCK_TURNS = 4              -- the army has not moved for this long: attack from where it stands
-local RALLY_RADIUS = 2             -- units wait this close to the rally point
-local MIN_FIGHTER = 20             -- weaker units (scouts, slingers) scout instead of fighting
-local MAX_ARMY = 12
-local HURT = 53                    -- damage (of 100) at which a unit rests instead of advancing
+OPENING_ARMY = 2             -- soldiers to have before that
+OPENING_CITIES = 2
+WAR_RESERVE = 10             -- soldiers beyond the number needed that are still trained while the attack is on
+LOW_INCOME = 5              -- gold per turn below which the upkeep of the army comes first
+WAR_GOLD = 4                 -- not with less gold than this: more soldiers could not be paid
+OPENING_DISTANCE = 7
+RUSH_UNTIL_TURN = 60         -- no win by then: expand to LATE_CITIES as well
+LATE_CITIES = 3
+FAR_TURN = 12                -- enemy capital still unknown by then, or further away than
+FAR_DISTANCE = 12            -- this: more cities first, a one-city rush arrives too late
+ASSAULT_UNITS = 8            -- healthy units at the rally point before we attack together, at least
+MAX_NEEDED = 18              -- and at most, however strong the city
+FIGHT_MARGIN = 5             -- strength the city turns out to have on top of the number shown
+HEALING_ALLOWANCE = 1.5      -- damage to plan for, relative to the city's health
+HARD = 12                    -- needing this many: look for an easier city first. Well above ASSAULT_UNITS, or any three guards will do
+LONG_SIEGE = 9               -- needing this many units: bring a battering ram even without walls in sight
+MIN_CITY_DAMAGE = 5          -- hitting a city for less (walls, no ram) only loses units
+WAVE_UNITS = 2               -- reinforcements leave the rally point in groups of this size
+REGROUP_BELOW = 3            -- healthy units left at the front: fall back and gather again
+RALLY_DISTANCE = 4           -- rally point's distance from the enemy capital
+RALLY_LIMIT = 14             -- and at most, where their borders keep us from getting closer
+RALLY_DETOUR = 5            -- movement points the usual rally point may cost beyond one in front of the border
+STEP_GAIN = 8                -- a lesser city of the enemy comes before the capital only if it is this much closer
+PATIENCE = 5                 -- turns to wait for the full number once ASSAULT_UNITS are there; then one fewer each turn
+STUCK_TURNS = 4              -- the army has not moved for this long: attack from where it stands
+RALLY_RADIUS = 2             -- units wait this close to the rally point
+MIN_FIGHTER = 20             -- weaker units (scouts, slingers) scout instead of fighting
+MAX_ARMY = 12
+HURT = 53                    -- damage (of 100) at which a unit rests instead of advancing
 -- What each option is worth to a unit, in points of damage.
 local WEIGHT = {
 	focus = 0.5,                   -- per point of damage an enemy unit already has: finish one before starting on the next
@@ -50,71 +51,71 @@ local WEIGHT = {
 	heal = 1.5,                    -- per point healed by pillaging
 	loot = 25,                     -- pillaging for gold, science, culture or faith
 }
-local SIEGE_STEPS = 2              -- detour, in movement points, worth making per extra tile closed off around the city
-local LATE_MOVES = 6               -- when a new era begins it can take this many seconds
-local SETTLE_SECONDS = 0.4         -- after a turn begins, until units have their movement back
-local ATTACK_SECONDS = 4           -- attacks are animated, their result shows up late
-local RETRY_SECONDS = 1.5          -- wait this long for an order to take effect
-local MAX_ATTEMPTS = 4             -- then ask the player
-local POPUP_SECONDS = 1.0          -- how long AUTO leaves a popup up
-local MINOR_DISTANCE = 12          -- a city-state this close is worth taking while the enemy is out of reach
-local KEEP_EXPLORING = 2           -- units that go on looking for the enemy meanwhile
-local EXPLORERS = 6                -- more units do not find the enemy any sooner
-local EXPLORE_APART = 8            -- explorers pick goals at least this far from each other
-local EXPLORE_GAIN = 3             -- goals that uncover less are left for last
-local DEAD_GOAL_TURNS = 10         -- how long to leave a place alone that nobody could get closer to
+SIEGE_STEPS = 2              -- detour, in movement points, worth making per extra tile closed off around the city
+LATE_MOVES = 6               -- when a new era begins it can take this many seconds
+SETTLE_SECONDS = 0.4         -- after a turn begins, until units have their movement back
+ATTACK_SECONDS = 4           -- attacks are animated, their result shows up late
+RETRY_SECONDS = 1.5          -- wait this long for an order to take effect
+MAX_ATTEMPTS = 4             -- then ask the player
+POPUP_SECONDS = 1.0          -- how long AUTO leaves a popup up
+MINOR_DISTANCE = 12          -- a city-state this close is worth taking while the enemy is out of reach
+KEEP_EXPLORING = 2           -- units that go on looking for the enemy meanwhile
+EXPLORERS = 6                -- more units do not find the enemy any sooner
+EXPLORE_APART = 8            -- explorers pick goals at least this far from each other
+EXPLORE_GAIN = 3             -- goals that uncover less are left for last
+DEAD_GOAL_TURNS = 10         -- how long to leave a place alone that nobody could get closer to
 local SCOUT_TURN, SCOUT_UNTIL = 5, 25   -- enemy not found: build one scout between these turns
-local BLIND_TURN = 20              -- no enemy city seen by then: march on their borders
-local TIRED = 50                   -- damage at which a unit rests instead of exploring
-local THREAT_DISTANCE = 3          -- enemies this close to one of our cities are fought off
-local DEFEND_DISTANCE = 8          -- by the units this close to them
-local DEFENDERS_FREE = 2           -- enemy units the normal army copes with; one more of ours for each beyond
-local SHAKY_LOYALTY = 90           -- a city falling below this gets a governor, moved there if need be
-local GOVERNOR_STAY = 10           -- turns before a governor may be moved again
-local STEP_DETOUR = 6              -- extra distance worth walking to take a city on the way to the enemy capital
-local WALLS_BY_TURN = 35           -- enemy walls went up on turns 37 and 42: an attack still going by then brings a ram
-local SIEGE_TURNS = 5              -- what an attack takes once everybody is there
-local RAM_PARTY = 4                -- units that can use the ram (melee, anti-cavalry) to have when it is needed
-local STAGE_UNITS = 3              -- wait just outside the city for this many, so that they strike together
-local STAGE_TURNS = 2              -- or until nobody new has arrived for this long
-local REFIT = 40                   -- damage above which a unit heals at the rally point before the next attack
-local WALL_BREAKERS = 5            -- archers (a catapult counts for SIEGE_WORTH) that bring walls down without a ram
-local SIEGE_WORTH = 3
-local SIEGE_ENGINES = 3            -- catapults to have against a city with walls
-local RAM_NEAR = 6                 -- a ram further from the city than this does not count
-local KEEP_HP = 35                 -- no attack that leaves a unit with less: the enemy finishes it off on their turn
-local HITS = 3                     -- most enemy blows a unit is expected to take in one turn
-local MAY_COME = 0.45               -- weight of a blow from an enemy that has to move up first
-local COVER = 0.19                 -- each friend next to it draws off this much of the fire
-local HEALED = 33                  -- damage down to which a unit rests once it has pulled out
-local VETERAN = 8                 -- health a unit keeps in reserve per promotion: four of them give two attacks a turn
-local PROMOTE_AT = 30              -- damage from which to take a waiting promotion: it also heals 50
-local ARCHERS_FIRST = 2            -- have this many before attacking a capital with an army around it
-local TRADER = 60                  -- worth of plundering a trade route
-local QUICK_TURNS = 2.8              -- a city without walls that falls this fast is taken at once, their army or not
-local HEAL_DISTANCE = 6            -- the wounded go home if our land is this close: units heal faster there
+BLIND_TURN = 20              -- no enemy city seen by then: march on their borders
+TIRED = 50                   -- damage at which a unit rests instead of exploring
+THREAT_DISTANCE = 3          -- enemies this close to one of our cities are fought off
+DEFEND_DISTANCE = 8          -- by the units this close to them
+DEFENDERS_FREE = 2           -- enemy units the normal army copes with; one more of ours for each beyond
+SHAKY_LOYALTY = 90           -- a city falling below this gets a governor, moved there if need be
+GOVERNOR_STAY = 10           -- turns before a governor may be moved again
+STEP_DETOUR = 6              -- extra distance worth walking to take a city on the way to the enemy capital
+WALLS_BY_TURN = 35           -- enemy walls went up on turns 37 and 42: an attack still going by then brings a ram
+SIEGE_TURNS = 5              -- what an attack takes once everybody is there
+RAM_PARTY = 4                -- units that can use the ram (melee, anti-cavalry) to have when it is needed
+STAGE_UNITS = 3              -- wait just outside the city for this many, so that they strike together
+STAGE_TURNS = 2              -- or until nobody new has arrived for this long
+REFIT = 40                   -- damage above which a unit heals at the rally point before the next attack
+WALL_BREAKERS = 5            -- archers (a catapult counts for SIEGE_WORTH) that bring walls down without a ram
+SIEGE_WORTH = 3
+SIEGE_ENGINES = 3            -- catapults to have against a city with walls
+RAM_NEAR = 6                 -- a ram further from the city than this does not count
+KEEP_HP = 35                 -- no attack that leaves a unit with less: the enemy finishes it off on their turn
+HITS = 3                     -- most enemy blows a unit is expected to take in one turn
+MAY_COME = 0.45               -- weight of a blow from an enemy that has to move up first
+COVER = 0.19                 -- each friend next to it draws off this much of the fire
+HEALED = 33                  -- damage down to which a unit rests once it has pulled out
+VETERAN = 8                 -- health a unit keeps in reserve per promotion: four of them give two attacks a turn
+PROMOTE_AT = 30              -- damage from which to take a waiting promotion: it also heals 50
+ARCHERS_FIRST = 2            -- have this many before attacking a capital with an army around it
+TRADER = 60                  -- worth of plundering a trade route
+QUICK_TURNS = 2.8              -- a city without walls that falls this fast is taken at once, their army or not
+HEAL_DISTANCE = 6            -- the wounded go home if our land is this close: units heal faster there
 local BURNING, FLOODING, NEAR_FIRE = 6, 2, 3   -- how many movement points it is worth to end a turn elsewhere
-local FIELD_RADIUS = 5             -- enemy units this close to the city are dealt with before the city
-local FIELD_ODDS = 3.2               -- unless we have this many healthy units for each of theirs
-local HUNT_PARTY = 3               -- close in on an enemy unit together, not one by one
-local OUTNUMBERED = 1.5            -- fall back to gather when their strength in the field is this many times ours
-local STALEMATE_TURNS = 5          -- without any fighting: go for the city after all
-local FINISH = 0.6                 -- unless the city is this close to falling
-local FINISH_TURNS = 2             -- a city at least half down that falls within this: everybody near stays for it, the wounded too
-local BEGUN = 0.3                  -- a city damaged this much is not left for another target
-local TOWARDS = 3                  -- explorers: per tile closer to an enemy capital we know no way to yet
-local MIN_RANGED = 25              -- ranged strength from which a unit counts as part of the army (archers)
-local RANGED_SHARE = 0.47          -- of the army: they hit from behind, where there is more room, and take no damage back
-local GUARDS = 2                   -- units sent against each enemy near our cities
-local MAX_CITIES = 6               -- with a full army, settle up to this many
-local LOYALTY_RANGE = 9            -- foreign cities press on the loyalty of ours up to this distance
-local BUILDER_TURN = 30             -- from here on, or once the army is big enough, spare gold buys a builder
-local CITIES_PER_BUILDER = 2
-local NO_BUILD_TURNS = 15          -- how long to leave a plot alone where the game offered no improvement
+FIELD_RADIUS = 5             -- enemy units this close to the city are dealt with before the city
+FIELD_ODDS = 3.2               -- unless we have this many healthy units for each of theirs
+HUNT_PARTY = 3               -- close in on an enemy unit together, not one by one
+OUTNUMBERED = 1.5            -- fall back to gather when their strength in the field is this many times ours
+STALEMATE_TURNS = 5          -- without any fighting: go for the city after all
+FINISH = 0.6                 -- unless the city is this close to falling
+FINISH_TURNS = 2             -- a city at least half down that falls within this: everybody near stays for it, the wounded too
+BEGUN = 0.3                  -- a city damaged this much is not left for another target
+TOWARDS = 3                  -- explorers: per tile closer to an enemy capital we know no way to yet
+MIN_RANGED = 25              -- ranged strength from which a unit counts as part of the army (archers)
+RANGED_SHARE = 0.47          -- of the army: they hit from behind, where there is more room, and take no damage back
+GUARDS = 2                   -- units sent against each enemy near our cities
+MAX_CITIES = 6               -- with a full army, settle up to this many
+LOYALTY_RANGE = 9            -- foreign cities press on the loyalty of ours up to this distance
+BUILDER_TURN = 30             -- from here on, or once the army is big enough, spare gold buys a builder
+CITIES_PER_BUILDER = 2
+NO_BUILD_TURNS = 15          -- how long to leave a plot alone where the game offered no improvement
 -- What improving a plot is worth: iron and horses make better units possible.
 local PLOT_VALUE = { strategic = 30, resource = 15, hills = 8, flat = 5 }
-local MIN_CITY_DISTANCE = 4
-local SETTLE_SEARCH_RADIUS = 7
+MIN_CITY_DISTANCE = 4
+SETTLE_SEARCH_RADIUS = 7
 
 local TECH_PRIORITY = { "TECH_MINING", "TECH_ANIMAL_HUSBANDRY", "TECH_ARCHERY", "TECH_MASONRY", "TECH_BRONZE_WORKING", "TECH_IRON_WORKING",
 	-- A longer war needs better soldiers: crossbows, then men-at-arms.
@@ -143,7 +144,7 @@ local PROMOTION_PRIORITY = {
 	"PROMOTION_BATTLECRY", "PROMOTION_COMMANDO", "PROMOTION_URBAN_WARFARE", "PROMOTION_ZWEIHANDER", "PROMOTION_TORTOISE",
 	"PROMOTION_VOLLEY", "PROMOTION_ARROW_STORM", "PROMOTION_INCENDIARIES", "PROMOTION_EMPLACEMENT",
 	"PROMOTION_THRUST", "PROMOTION_SCHILTRON", "PROMOTION_HOLD_THE_LINE", "PROMOTION_CHOKE_POINTS", "PROMOTION_ECHELON" }
-local SCREEN_SECONDS = 1.5         -- how long a leader stays on screen before AUTO ends the talk
+SCREEN_SECONDS = 1.5         -- how long a leader stays on screen before AUTO ends the talk
 
 -- AUTO waits while one of these screens is open; the player handles them, leader meetings included.
 local PLAYER_SCREENS = { "DiplomacyActionView", "DiplomacyDealView", "GovernmentScreen", "GovernorPanel", "TechTree", "CivicsTree", "ReligionScreen",
@@ -158,7 +159,7 @@ local TEXT = {
 }
 
 local OFF, ADVISE, AUTO = "OFF", "ADVISE", "AUTO"
-local ADVISE_SECONDS = 1.0         -- how often the advice is refreshed
+ADVISE_SECONDS = 1.0         -- how often the advice is refreshed
 
 local m_mode = OFF
 local m_lastAdvice = nil

@@ -18,7 +18,7 @@ def civ():
     lua.execute((ROOT / "tests/fake_civ.lua").read_text())
     lua.execute('AddUnit(1, "UNIT_SETTLER", 5, 5); AddUnit(2, "UNIT_WARRIOR", 6, 5)')
     # The scenes below are built around a force of six; the mod's own number is tuned and moves.
-    code, n = re.subn(r"^local ASSAULT_UNITS = \d+", "local ASSAULT_UNITS = 6", (MOD / "SpeedrunBot.lua").read_text(), flags=re.M)
+    code, n = re.subn(r"^ASSAULT_UNITS = \d+", "ASSAULT_UNITS = 6", (MOD / "SpeedrunBot.lua").read_text(), flags=re.M)
     assert n == 1
     lua.execute(code)
     return lua
@@ -1495,3 +1495,12 @@ def test_does_not_wait_for_ever_for_the_last_soldiers(civ):
         civ.eval("Run")(4)
     war = [e["turn"] for e in events(civ) if e["ev"] == "phase" and e["assault"]]
     assert war and 50 <= war[0] <= 56, war
+
+
+def test_leaves_room_below_the_limit_of_200_locals():
+    # v29 had 193 and its button never appeared in the game.
+    text, n = (MOD / "SpeedrunBot.lua").read_text(), 0
+    for line in text.splitlines():
+        if line.startswith("local "):
+            n += 1 if line.startswith("local function") else len(line[6:].split("=")[0].split("--")[0].split(","))
+    assert n <= 130, n
