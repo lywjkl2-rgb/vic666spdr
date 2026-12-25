@@ -96,6 +96,7 @@ local function addCity(x, y)
 	function c:GetAssignedGovernor() return W.governed and W.governed[self.id] or nil end
 	function c:GetCulturalIdentity() return { GetLoyalty = function() return W.loyalty and W.loyalty[c.id] or 100 end,
 		GetLoyaltyPerTurn = function() return W.loyalty and W.loyalty[c.id] and -5 or 0 end } end
+	function c:GetPopulation() return c.people or 3 end
 	function c:GetName() return "CITY" .. self.id end
 	function c:GetBuildQueue() return { GetCurrentProductionTypeHash = function() return c.prod end, CanProduce = function() return true end } end
 	CITIES[#CITIES + 1] = c

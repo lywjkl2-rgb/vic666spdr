@@ -273,6 +273,7 @@ local function makeCity(side, x, y)
 	function c:IsOriginalCapital() return true end
 	function c:GetDistrictID() return 7 end
 	function c:GetAssignedGovernor() end
+	function c:GetPopulation() return 4 end
 	function c:GetCulturalIdentity() return { GetLoyalty = function() return 100 end, GetLoyaltyPerTurn = function() return 0 end } end
 	local queue = { GetCurrentProductionTypeHash = function() return c.prod end,
 		CanProduce = function(_, hash)

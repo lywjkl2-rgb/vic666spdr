@@ -5,7 +5,7 @@
 -- Functions and numeric settings are global on purpose: Lua allows 200 locals per file (v29 had 193 and did not
 -- show up in the game), and this context has its own globals.
 
-local VERSION = 33
+local VERSION = 34
 TICK_SECONDS = 0.25          -- pause between orders, lets the game core catch up
 END_TURN_RETRY_SECONDS = 3
 MAX_ORDERS_PER_UNIT = 4      -- per turn, before we stop trying
@@ -42,6 +42,10 @@ RUSH_DISTANCE = 14
 RUSH_KNOWN_BY = 30            -- one found this near before that turn is rushed after all
 GROW_CITIES = 5
 GROW_ARMY = 3                 -- soldiers before the first campus; one more for each city later
+GROW_ARM = 60                 -- soldiers before anything but settlers from here on, or as soon as crossbows are known
+REFUSED_TRIES = 2             -- an item the city did not accept this often is left out for REFUSED_TURNS
+REFUSED_TURNS = 5
+REFUSED_ITEMS = 6             -- so many in one turn; more, and it is not the items that are wrong
 GROW_UNTIL = 75               -- march by then, whatever has been researched
 GROW_FORCE = 10               -- soldiers to have, with crossbows known, to march earlier
 SITE_LEAST = 14               -- a city site worth less is not worth a settler (dry plains 16, tundra on a river 10)
@@ -197,6 +201,7 @@ local m_siegeLogged = nil
 local m_over = false               -- the game has been won or lost
 local m_still = { turn = 0, n = 0, at = {} }   -- how long the gathering army has stood still, and where
 local m_stall = {}                 -- { key, health, since }: how long the attack has not hurt the city
+local m_refused = {}               -- "city:item" -> turn until which not to ask for it again
 local m_growth = nil               -- nil: undecided, true: growing, false: done with it or never needed
 local m_sites = { value = {}, claim = {} }   -- plot index -> worth as a city site this turn; settler -> plot it is going to
 local m_clues = 0                  -- cities known of the rival whose capital is still hidden
@@ -1240,9 +1245,21 @@ function PlanCityRepair(city, can)
 	end
 end
 
+-- What the city can start now. The game says yes to a building whose technology is still missing: v33 asked for
+-- universities before Education, four times a turn, until the player chose something else (turns 65, 69 and 70).
+function CanStart(player, queue, city, row)
+	if not row then return false end
+	local tech = row.PrereqTech and GameInfo.Technologies[row.PrereqTech]
+	if tech and not player:GetTechs():HasTech(tech.Index) then return false end
+	local civic = row.PrereqCivic and GameInfo.Civics[row.PrereqCivic]
+	if civic and not player:GetCulture():HasCivic(civic.Index) then return false end
+	if city and (m_refused[city:GetID() .. ":" .. row.Hash] or 0) > Turn() then return false end
+	return queue:CanProduce(row.Hash, false, true)
+end
+
 -- Growing: cities, a campus with its library in each, one encampment with barracks for a Great General, then soldiers.
 function PlanGrowth(player, queue, city)
-	local function can(row) return row and queue:CanProduce(row.Hash, false, true) end
+	local function can(row) return CanStart(player, queue, city, row) end
 	local army, cities = CountArmy(player), CountCities(player)
 	local function soldier()
 		local ranged = 0
@@ -1272,7 +1289,15 @@ function PlanGrowth(player, queue, city)
 	if best then return best, "unit" end
 	local settler, builder, trader = GameInfo.Units["UNIT_SETTLER"], GameInfo.Units["UNIT_BUILDER"], GameInfo.Units["UNIT_TRADER"]
 	if can(settler) and WantsSettler(player) then return settler, "unit" end
-	if can(builder) and WantsBuilder(player) then return builder, "unit" end
+	-- v33 stood at 8 soldiers from turn 59 on, two short of the march, and built barracks and universities.
+	local crossbows = GameInfo.Technologies["TECH_MACHINERY"]
+	if army < GROW_FORCE and (Turn() >= GROW_ARM or crossbows and player:GetTechs():HasTech(crossbows.Index)) then
+		best = soldier()
+		if best then return best, "unit" end
+	end
+	-- A city just founded needs ten turns for a builder: others can do that.
+	local small = cities > 1 and Try("population", function() return city:GetPopulation() < 2 end)
+	if not small and can(builder) and WantsBuilder(player) then return builder, "unit" end
 	best = building("BUILDING_MONUMENT")
 	if best then return best, "building" end
 	local plot
@@ -1302,7 +1327,7 @@ function PlanGrowth(player, queue, city)
 end
 
 function PlanProduction(player, queue, city)
-	local function can(row) return row and queue:CanProduce(row.Hash, false, true) end
+	local function can(row) return CanStart(player, queue, city, row) end
 	if city and IsGrowing() then
 		local plan = Try("plan_growth", function()
 			local row, kind, plot = PlanGrowth(player, queue, city)
@@ -1365,10 +1390,21 @@ function DoProduction(player)
 		if current ~= 0 then
 			Landed(key, current, "production")
 		else
+			local before = m_asked[key]
+			if before and before.what and before.n >= REFUSED_TRIES and m_clock - before.at >= RETRY_SECONDS
+				and (before.refused or 0) < REFUSED_ITEMS then
+				m_refused[city:GetID() .. ":" .. before.what] = Turn() + REFUSED_TURNS
+				Log("refused", { city = city:GetID(), item = before.item })
+				before.n, before.what, before.refused = 0, nil, (before.refused or 0) + 1
+			end
 			local row, kind, plot = PlanProduction(player, queue, city)
 			local may, ask = MayAsk(key)
 			if may and not row then
 				m_problem = "생산: 가능한 항목을 찾지 못함"
+				if ask.refused then      -- everything was refused: it is not the items, so ask for them again next turn
+					m_problem = "생산 명령이 적용되지 않음: " .. ask.item
+					m_refused, ask.n = {}, MAX_ATTEMPTS
+				end
 				Log("production_none", { city = city:GetID() })
 			elseif may then
 				ask.what = row.Hash
@@ -1385,6 +1421,7 @@ function DoProduction(player)
 					p[CityOperationTypes.PARAM_INSERT_MODE] = CityOperationTypes.VALUE_EXCLUSIVE
 				end
 				local item = row.UnitType or row.BuildingType or row.DistrictType
+				ask.item = item
 				if ask.n == MAX_ATTEMPTS then m_problem = "생산 명령이 적용되지 않음: " .. item end
 				CityManager.RequestOperation(city, CityOperationTypes.BUILD, p)
 				Log("production", { city = city:GetID(), item = item, try = ask.n, at = plot and plot:GetX() .. "," .. plot:GetY() })
@@ -2853,7 +2890,7 @@ end
 
 -- Buy or build one only if there is something for it to do.
 function WantsBuilder(player)
-	local cities, builders, work = 0, 0, false
+	local cities, builders = 0, 0
 	local row = GameInfo.Units["UNIT_BUILDER"]
 	if not row then return false end
 	for _, city in player:GetCities():Members() do
@@ -2862,11 +2899,24 @@ function WantsBuilder(player)
 	end
 	for _, unit in player:GetUnits():Members() do if IsBuilder(unit) then builders = builders + 1 end end
 	if builders >= math.ceil(cities / CITIES_PER_BUILDER) then return false end
+	-- Fields nobody works are wasted: v33 made nine builders for five small cities.
+	local people = Try("people", function()
+		local n = 0
+		for _, city in player:GetCities():Members() do n = n + city:GetPopulation() end
+		return n
+	end)
+	local fields, work, urgent = 0, false, false
 	for i = 0, Map.GetPlotCount() - 1 do
 		local plot = Map.GetPlotByIndex(i)
-		if plot:GetOwner() == Me() and PlotValue(plot) then return true end
+		if plot:GetOwner() == Me() then
+			local value = PlotValue(plot)
+			if value then
+				work = true
+				if value >= PLOT_VALUE.resource then urgent = true end
+			elseif plot:GetImprovementType() ~= -1 then fields = fields + 1 end
+		end
 	end
-	return false
+	return urgent or work and (not people or fields <= people)
 end
 
 function TradeOperation()

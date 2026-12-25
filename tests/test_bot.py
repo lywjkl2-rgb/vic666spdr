@@ -1774,3 +1774,50 @@ def test_scientist_goes_to_the_campus_and_is_used(civ):
     """)
     assert civ.eval("FIRST.name") == "great_move"
     assert civ.eval("THEN.name") == "great" and civ.eval("THEN.command == USE")
+
+
+def test_no_building_before_its_technology(civ):
+    # Poland v33, turn 65: CanProduce said yes to a university without Education, and production stood still.
+    growing(civ)
+    civ.execute("""WantsSettler, WantsBuilder = function() return false end, function() return false end
+        for _, n in ipairs({ "BUILDING_MONUMENT", "DISTRICT_CAMPUS", "DISTRICT_ENCAMPMENT", "BUILDING_LIBRARY" }) do BUILT[n] = true end
+        GameInfo.Buildings.BUILDING_BARRACKS.PrereqTech = "TECH_MASONRY" """)
+    for i in range(4):
+        civ.execute(f'AddUnit({70 + i}, "UNIT_WARRIOR", {i}, 3)')
+    assert plan(civ).startswith("UNIT")
+
+
+def test_a_refused_item_does_not_hold_up_the_city(civ):
+    growing(civ)
+    civ.execute("""WantsSettler, WantsBuilder = function() return false end, function() return false end
+        EndTurnBlockingTypes.ENDTURN_BLOCKING_PRODUCTION = 99; W.block = 99
+        CityManager.RequestOperation = function(c, _, p)
+            if p[2] ~= GameInfo.Buildings.BUILDING_MONUMENT.Hash then c.prod = p[1] or p[2] or p[11]; W.block = nil end end""")
+    civ.eval("Run")(15)
+    assert [e["item"] for e in events(civ) if e["ev"] == "refused"] == ["BUILDING_MONUMENT"]
+    assert civ.eval("CITIES[1].prod == GameInfo.Districts.DISTRICT_CAMPUS.Hash")
+
+
+@pytest.mark.parametrize("turn, soldier", [(40, False), (62, True)])
+def test_soldiers_come_first_when_the_march_is_near(civ, turn, soldier):
+    growing(civ, 8)
+    civ.execute(f"""WantsSettler, WantsBuilder = function() return false end, function() return false end
+        W.turn = {turn}""")
+    assert plan(civ).startswith("UNIT") == soldier
+
+
+@pytest.mark.parametrize("people, wanted", [(1, False), (5, True)])
+def test_no_more_fields_than_people(civ, people, wanted):
+    growing(civ)
+    civ.execute(f"""CITIES[1].people = {people}
+        for x = 3, 8 do OWNED[x .. ",7"] = 0; if x < 6 then FARMS[x .. ",7"] = 1 end end""")
+    assert civ.eval("WantsBuilder(Players[0])") == wanted
+
+
+def test_a_new_city_leaves_builders_to_the_others(civ):
+    growing(civ)
+    civ.execute("""WantsSettler, WantsBuilder = function() return false end, function() return true end
+        CountCities = function() return 2 end; CITIES[1].people = 1""")
+    assert plan(civ) == "BUILDING_MONUMENT"
+    civ.execute("CITIES[1].people = 3")
+    assert plan(civ) == "UNIT_BUILDER"
